@@ -1,0 +1,21 @@
+{
+  "id": "./",
+  "name": "WebPlanner — Planification Physiologique Multi-Horizons",
+  "short_name": "WebPlanner",
+  "description": "Orchestrateur d'entraînement déterministe multi-horizons (SV1/SV2, kBox, WBLT, Reset T6-T7, WebBreath, WebRecovery, WebMental) et synchronisation Intervals.icu offline-first.",
+  "lang": "fr",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#060d18",
+  "theme_color": "#060d18",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "type": "image/svg+xml",
+      "sizes": "any",
+      "purpose": "any maskable"
+    }
+  ]
+}

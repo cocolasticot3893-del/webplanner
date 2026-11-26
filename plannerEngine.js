@@ -1,0 +1,1858 @@
+/**
+ * Moteur déterministe multi-horizons et solveur d'allocation de WebPlanner.
+ * Implémente exactement les équations de `docs/QUANT_MODEL.md` (normalisation MAD,
+ * fonction de transfert phi(0)=75, 4 sous-scores, inversion EWMA CTL/ATL,
+ * affûtage exponentiel, solveur glouton 6 étapes) et les verrous de `docs/PHYSIO_RULES.md`.
+ * Zéro aléa (`Math.random`), zéro dépendance externe.
+ */
+
+import { DEFAULT_SISTER_APP_URLS } from "./plannerVault.js";
+import { buildWorkoutFromArchetype, estimateTss } from "./workoutBuilder.js";
+
+export const EWMA_GAMMA_CTL = 41 / 42;
+export const EWMA_GAMMA_ATL = 6 / 7;
+export const EWMA_WEEKLY_FACTOR = 1 - Math.pow(EWMA_GAMMA_CTL, 7);
+export const MAD_GAUSSIAN_SCALE = 1.4826;
+
+const DAY_KEYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+const DOMAIN_WEIGHTS = Object.freeze({
+  auto: 0.30,
+  snc: 0.25,
+  musc: 0.25,
+  meta: 0.20,
+});
+
+const MODEL_RATIOS = Object.freeze({
+  POLARIZED: [0.80, 0.05, 0.15],
+  PYRAMIDAL: [0.75, 0.17, 0.08],
+  THRESHOLD: [0.72, 0.20, 0.08],
+  BLOCK: [0.70, 0.15, 0.15],
+  HYBRID: [0.78, 0.12, 0.10],
+  HEALTH: [0.85, 0.10, 0.05],
+});
+
+const PRIORS = Object.freeze({
+  hrv: { sign: 1, mu0: 65.0, sigma0: 12.0, floor: 3.0 },
+  restingHR: { sign: -1, mu0: 50.0, sigma0: 3.0, floor: 1.0 },
+  sleepSecs: { sign: 1, mu0: 27000.0, sigma0: 2700.0, floor: 900.0 },
+  PvtMedian: { sign: -1, mu0: 235.0, sigma0: 18.0, floor: 5.0 },
+  PvtLapses: { sign: -1, mu0: 1.0, sigma0: 1.5, floor: 0.5 },
+  StroopIES: { sign: -1, mu0: 750.0, sigma0: 60.0, floor: 15.0 },
+  HandgripMean: { sign: 1, mu0: 48.0, sigma0: 3.0, floor: 1.0 },
+  CogLoadUA: { sign: -1, mu0: 25.0, sigma0: 12.0, floor: 4.0 },
+  OverallStress: { sign: -1, mu0: 2.0, sigma0: 1.2, floor: 0.5 },
+  MuscularStress: { sign: -1, mu0: 2.0, sigma0: 1.2, floor: 0.5 },
+  PhysicalCap: { sign: 1, mu0: 4.0, sigma0: 1.2, floor: 0.5 },
+});
+
+function clip(val, min, max) {
+  return Math.min(max, Math.max(min, val));
+}
+
+function finiteOrNull(val) {
+  if (typeof val === "number") {
+    return Number.isFinite(val) ? val : null;
+  }
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function median(values) {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1
+    ? sorted[mid]
+    : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/**
+ * Fonction de transfert calibrée phi : [-3, +3] -> [0, 100] avec phi(0) = 75.
+ * @param {number} z
+ * @returns {number}
+ */
+export function phiTransfer(z) {
+  let raw;
+  if (z >= 0) {
+    raw = 75 + (25 / 3) * z;
+  } else if (z >= -1.5) {
+    raw = 75 + (25 / 1.5) * z;
+  } else {
+    raw = 50 + (50 / 1.5) * (z + 1.5);
+  }
+  return clip(raw, 0, 100);
+}
+
+/**
+ * Normalise une entrée statistique `{ count, median, mad }` pré-calculée.
+ * @param {unknown} entry
+ * @param {number} [scale=1]
+ */
+function parseBaselineEntry(entry, scale = 1) {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    return null;
+  }
+  const rawCount = finiteOrNull(/** @type {Record<string, unknown>} */ (entry).count);
+  const count = rawCount !== null ? Math.max(0, Math.round(rawCount)) : 0;
+  const rawMed = finiteOrNull(/** @type {Record<string, unknown>} */ (entry).median);
+  const rawMad = finiteOrNull(/** @type {Record<string, unknown>} */ (entry).mad);
+  return {
+    count,
+    median: rawMed !== null ? rawMed * scale : null,
+    mad: rawMad !== null ? Math.max(0, rawMad) * scale : null,
+  };
+}
+
+/**
+ * Extrait `{ count, median, mad }` depuis `baselineStats60d` (pré-calculé ou série brute).
+ * Aligne aussi les asymétries inter-couches (`sleepHours` <-> `sleepSecs`, `HandgripGauche/Droit` <-> `HandgripMean`).
+ * @param {Record<string, any> | Array<Record<string, any>> | null | undefined} baseline
+ * @param {string} field
+ */
+function resolveBaselineStats(baseline, field) {
+  if (!baseline || typeof baseline !== "object") {
+    return { count: 0, median: null, mad: null };
+  }
+
+  if (!Array.isArray(baseline)) {
+    const statsDict =
+      baseline.biomarkers60d && typeof baseline.biomarkers60d === "object" && !baseline.hrv
+        ? baseline.biomarkers60d
+        : baseline.baselines60d && typeof baseline.baselines60d === "object" && !baseline.hrv
+          ? baseline.baselines60d
+          : baseline;
+
+    const direct = parseBaselineEntry(statsDict[field], 1);
+    if (direct && (direct.count > 0 || (field !== "sleepSecs" && field !== "HandgripMean"))) {
+      return direct;
+    }
+
+    if (field === "sleepSecs") {
+      const sleepH = parseBaselineEntry(statsDict.sleepHours, 3600);
+      if (sleepH) return sleepH;
+    }
+
+    if (field === "HandgripMean") {
+      const g = parseBaselineEntry(statsDict.HandgripGauche, 1);
+      const d = parseBaselineEntry(statsDict.HandgripDroit, 1);
+      const gValid = g && g.count > 0 && g.median !== null;
+      const dValid = d && d.count > 0 && d.median !== null;
+      if (gValid && dValid) {
+        return {
+          count: Math.min(g.count, d.count),
+          median: (/** @type {number} */ (g.median) + /** @type {number} */ (d.median)) / 2,
+          mad: ((g.mad ?? 0) + (d.mad ?? 0)) / 2,
+        };
+      }
+      if (gValid) return g;
+      if (dValid) return d;
+    }
+
+    return direct ?? { count: 0, median: null, mad: null };
+  }
+
+  const values = [];
+  for (const row of baseline) {
+    if (!row || typeof row !== "object") continue;
+    let val = null;
+    if (field === "HandgripMean") {
+      const g = finiteOrNull(row.HandgripGauche);
+      const d = finiteOrNull(row.HandgripDroit);
+      if (g !== null && d !== null) val = (g + d) / 2;
+      else val = g ?? d;
+    } else if (field === "sleepSecs") {
+      val = finiteOrNull(row.sleepSecs);
+      if (val === null) {
+        const sh = finiteOrNull(row.sleepHours);
+        if (sh !== null && sh > 0) val = sh * 3600;
+      }
+    } else {
+      val = finiteOrNull(row[field]);
+    }
+    if (val !== null) values.push(val);
+  }
+
+  if (!values.length) return { count: 0, median: null, mad: null };
+  const med = median(values);
+  const mad = median(values.map((v) => Math.abs(v - /** @type {number} */ (med))));
+  return { count: values.length, median: med, mad };
+}
+
+/**
+ * Calcule le Z-score robuste orienté et borné `[-3, +3]` via MAD * 1.4826 + priors.
+ * @param {number | null} value
+ * @param {string} field
+ * @param {Record<string, any> | Array<Record<string, any>> | null | undefined} baselineStats60d
+ */
+export function computeRobustZScore(value, field, baselineStats60d) {
+  const x = finiteOrNull(value);
+  const prior = PRIORS[field];
+  if (x === null || !prior) return null;
+
+  const stats = resolveBaselineStats(baselineStats60d, field);
+  const n = stats.count;
+  const alpha = clip(n / 7, 0, 1);
+
+  let muEff = prior.mu0;
+  let sigmaEff = prior.sigma0;
+
+  if (n >= 1 && stats.median !== null) {
+    muEff = alpha * stats.median + (1 - alpha) * prior.mu0;
+    const sigmaMad = MAD_GAUSSIAN_SCALE * (stats.mad ?? 0);
+    sigmaEff = Math.max(
+      alpha * sigmaMad + (1 - alpha) * prior.sigma0,
+      prior.floor
+    );
+  }
+
+  const z = clip(prior.sign * ((x - muEff) / sigmaEff), -3.0, 3.0);
+  return { z, n, muEff, sigmaEff };
+}
+
+/**
+ * Opérateur d'agrégation et renormalisation dynamique sur valeurs non-nulles.
+ * @param {Array<[number | null, number]>} pairs
+ * @returns {number | null}
+ */
+function renormDomainScore(pairs) {
+  let wAvail = 0;
+  let weightedSum = 0;
+  for (const [u, w] of pairs) {
+    if (u === null || !Number.isFinite(u) || w <= 0) continue;
+    wAvail += w;
+    weightedSum += w * u;
+  }
+  if (wAvail <= 0) return null;
+  return clip(weightedSum / wAvail, 0, 100);
+}
+
+/**
+ * Calcule le score de readiness multidimensionnel `R_t in [0, 100]` et les verrous durs.
+ */
+export function computeMultidimensionalReadiness({
+  todayWellness = {},
+  prevEveningWellness = {},
+  recentActivities48h = [],
+  baselineStats60d = {},
+  athleteProfile = {},
+  nowIso,
+} = {}) {
+  const today =
+    todayWellness && typeof todayWellness === "object" && !Array.isArray(todayWellness)
+      ? todayWellness
+      : {};
+  const prev =
+    prevEveningWellness && typeof prevEveningWellness === "object" && !Array.isArray(prevEveningWellness)
+      ? prevEveningWellness
+      : {};
+  const evalDate = nowIso ? new Date(nowIso) : new Date();
+  const evalMs = Number.isNaN(evalDate.getTime()) ? Date.now() : evalDate.getTime();
+
+  // --- 1. S_auto ---
+  const hrvVal = finiteOrNull(today.hrv);
+  const hrvZObj = computeRobustZScore(hrvVal, "hrv", baselineStats60d);
+  const uHrv = hrvZObj ? phiTransfer(hrvZObj.z) : null;
+
+  const rhrVal = finiteOrNull(today.restingHR);
+  const rhrZObj = computeRobustZScore(rhrVal, "restingHR", baselineStats60d);
+  const uRhr = rhrZObj ? phiTransfer(rhrZObj.z) : null;
+
+  const sleepSecsVal = finiteOrNull(today.sleepSecs);
+  const sleepZObj = computeRobustZScore(sleepSecsVal, "sleepSecs", baselineStats60d);
+  const uSleep =
+    sleepZObj && sleepSecsVal !== null
+      ? Math.min(phiTransfer(sleepZObj.z), sleepSecsVal < 18000 ? 30 : 100)
+      : null;
+
+  const rawSleepHyg = prev.SleepHygiene ?? today.SleepHygiene;
+  const sleepHygNum =
+    typeof rawSleepHyg === "boolean"
+      ? rawSleepHyg ? 1 : 0
+      : finiteOrNull(rawSleepHyg);
+  const uHyg = sleepHygNum === null ? null : sleepHygNum >= 1 ? 85 : 35;
+
+  const sAuto = renormDomainScore([
+    [uHrv, 0.40],
+    [uRhr, 0.25],
+    [uSleep, 0.25],
+    [uHyg, 0.10],
+  ]);
+
+  // --- 2. S_snc ---
+  const cogZRaw = finiteOrNull(today.CognitiveZ);
+  const uCogZ = cogZRaw !== null ? phiTransfer(clip(cogZRaw, -3, 3)) : null;
+
+  const pvtVal = finiteOrNull(today.PvtMedian);
+  const pvtZObj = computeRobustZScore(pvtVal, "PvtMedian", baselineStats60d);
+  const uPvt = pvtZObj ? phiTransfer(pvtZObj.z) : null;
+
+  const lapsesVal = finiteOrNull(today.PvtLapses);
+  const lapsesZObj = computeRobustZScore(lapsesVal, "PvtLapses", baselineStats60d);
+  const uLapses =
+    lapsesZObj && lapsesVal !== null
+      ? Math.min(phiTransfer(lapsesZObj.z), lapsesVal >= 5 ? 25 : 100)
+      : null;
+
+  const stroopVal = finiteOrNull(today.StroopIES);
+  const stroopZObj = computeRobustZScore(stroopVal, "StroopIES", baselineStats60d);
+  const uStroop = stroopZObj ? phiTransfer(stroopZObj.z) : null;
+
+  const hgLeft = finiteOrNull(today.HandgripGauche);
+  const hgRight = finiteOrNull(today.HandgripDroit);
+  const hgMean =
+    hgLeft !== null && hgRight !== null
+      ? (hgLeft + hgRight) / 2
+      : hgLeft ?? hgRight;
+  const hgAsymPct =
+    hgLeft !== null && hgRight !== null && Math.max(hgLeft, hgRight) > 0
+      ? (Math.abs(hgLeft - hgRight) / Math.max(hgLeft, hgRight)) * 100
+      : null;
+  const hgZObj = computeRobustZScore(hgMean, "HandgripMean", baselineStats60d);
+  const uHg = hgZObj ? phiTransfer(hgZObj.z) : null;
+
+  const cogLoadVal = finiteOrNull(prev.CogLoadUA ?? today.CogLoadUA);
+  const cogLoadZObj = computeRobustZScore(cogLoadVal, "CogLoadUA", baselineStats60d);
+  const uCogLoad = cogLoadZObj ? phiTransfer(cogLoadZObj.z) : null;
+
+  const overallStressVal = finiteOrNull(prev.OverallStress ?? today.OverallStress);
+  const stressZObj = computeRobustZScore(
+    overallStressVal,
+    "OverallStress",
+    baselineStats60d
+  );
+  const uStress =
+    overallStressVal === null
+      ? null
+      : (() => {
+          const uAbs = clip(100 - 14 * overallStressVal, 0, 100);
+          return stressZObj && stressZObj.n >= 7
+            ? 0.5 * uAbs + 0.5 * phiTransfer(stressZObj.z)
+            : uAbs;
+        })();
+
+  const sSnc = renormDomainScore([
+    [uCogZ, 0.20],
+    [uPvt, 0.15],
+    [uLapses, 0.10],
+    [uStroop, 0.15],
+    [uHg, 0.15],
+    [uCogLoad, 0.125],
+    [uStress, 0.125],
+  ]);
+
+  // --- 3. S_musc + ResidualStrain ---
+  const strengthActs = (Array.isArray(recentActivities48h) ? recentActivities48h : [])
+    .filter((act) => act && act.type === "WeightTraining");
+
+  let eRes36 = 0;
+  let residualStrain48 = 0;
+  let latestStrengthHours = null;
+  let latestStrengthStrain = 0;
+  let latestStrengthTut = 0;
+
+  for (const act of strengthActs) {
+    const strain = Math.max(
+      0,
+      finiteOrNull(act.EccentricStrainIndex) ??
+        finiteOrNull(act.telemetryJson?.strain) ??
+        0
+    );
+    const tut = Math.max(
+      0,
+      finiteOrNull(act.PpgEffectiveTut) ??
+        finiteOrNull(act.telemetryJson?.tut) ??
+        0
+    );
+    const actMs = Date.parse(String(act.start_date_local ?? act.start_date ?? ""));
+    const deltaHours = Number.isFinite(actMs)
+      ? Math.max(0, (evalMs - actMs) / 3600000)
+      : 0;
+    if (deltaHours <= 168) {
+      eRes36 += strain * Math.exp(-deltaHours / 36.0);
+    }
+    if (deltaHours <= 96) {
+      residualStrain48 += strain * Math.exp(-deltaHours / 48.0);
+    }
+    if (latestStrengthHours === null || deltaHours < latestStrengthHours) {
+      latestStrengthHours = deltaHours;
+      latestStrengthStrain = strain;
+      latestStrengthTut = tut;
+    }
+  }
+
+  const muscStressVal = finiteOrNull(prev.MuscularStress ?? today.MuscularStress);
+  const muscZObj = computeRobustZScore(
+    muscStressVal,
+    "MuscularStress",
+    baselineStats60d
+  );
+  const uMuscStress =
+    muscStressVal === null
+      ? null
+      : (() => {
+          const uAbs = clip(100 - 15 * muscStressVal, 0, 100);
+          return muscZObj && muscZObj.n >= 7
+            ? 0.5 * uAbs + 0.5 * phiTransfer(muscZObj.z)
+            : uAbs;
+        })();
+
+  const physCapVal = finiteOrNull(prev.PhysicalCap ?? today.PhysicalCap);
+  const pcapZObj = computeRobustZScore(physCapVal, "PhysicalCap", baselineStats60d);
+  const uPhysCap =
+    physCapVal === null
+      ? null
+      : (() => {
+          const uAbs = clip(15 * physCapVal + 10, 0, 100);
+          return pcapZObj && pcapZObj.n >= 7
+            ? 0.5 * uAbs + 0.5 * phiTransfer(pcapZObj.z)
+            : uAbs;
+        })();
+
+  const wbltG = finiteOrNull(today.WBLTG);
+  const wbltD = finiteOrNull(today.WBLTD);
+  const wbltMin =
+    wbltG !== null && wbltD !== null ? Math.min(wbltG, wbltD) : wbltG ?? wbltD;
+  const wbltAsym =
+    finiteOrNull(today.WBLTAsym) ??
+    (wbltG !== null && wbltD !== null ? Math.abs(wbltG - wbltD) : null);
+  const raideur = finiteOrNull(today.RaideurCheville);
+
+  const pAsym =
+    wbltAsym === null || wbltAsym <= 1.0
+      ? 0
+      : 12.0 * clip((wbltAsym - 1.0) / 2.0, 0, 1.5);
+  const pStiff =
+    raideur === null || raideur <= 10.0
+      ? 0
+      : 15.0 * clip((raideur - 10.0) / 25.0, 0, 1.5);
+  const piArt = Math.min(30.0, pAsym + pStiff);
+
+  const hasMuscularSignal =
+    strengthActs.length > 0 ||
+    muscStressVal !== null ||
+    physCapVal !== null ||
+    wbltAsym !== null ||
+    raideur !== null;
+
+  const uEcc = hasMuscularSignal
+    ? clip(80.0 - (eRes36 / 120.0) * 55.0, 0, 80.0)
+    : null;
+
+  const sMuscBase = renormDomainScore([
+    [uEcc, 0.40],
+    [uMuscStress, 0.30],
+    [uPhysCap, 0.30],
+  ]);
+  const sMusc = sMuscBase === null ? null : clip(sMuscBase - piArt, 0, 100);
+
+  // --- 4. S_meta ---
+  const fuelingVal = finiteOrNull(prev.FuelingRecov ?? today.FuelingRecov);
+  const uFuel = fuelingVal === null ? null : clip(25 * fuelingVal + 25, 0, 100);
+
+  const ctl = finiteOrNull(today.ctl ?? prev.ctl);
+  const atl = finiteOrNull(today.atl ?? prev.atl);
+  const tsbMorning =
+    finiteOrNull(today.tsb) ??
+    (ctl !== null && atl !== null ? ctl - atl : null);
+  const uTsb =
+    tsbMorning === null
+      ? null
+      : (() => {
+          const denom = Math.max(ctl ?? 20, 20.0);
+          const rTsb = tsbMorning / denom;
+          return clip(77.5 + 75.0 * rTsb, 0, 100);
+        })();
+
+  const sMeta = renormDomainScore([
+    [uFuel, 0.50],
+    [uTsb, 0.50],
+  ]);
+
+  // --- Agrégation globale R_t ---
+  const domainPairs = [
+    ["auto", sAuto, DOMAIN_WEIGHTS.auto],
+    ["snc", sSnc, DOMAIN_WEIGHTS.snc],
+    ["musc", sMusc, DOMAIN_WEIGHTS.musc],
+    ["meta", sMeta, DOMAIN_WEIGHTS.meta],
+  ];
+
+  let conf = 0;
+  let scoreSum = 0;
+  for (const [, sVal, omega] of domainPairs) {
+    if (sVal !== null) {
+      conf += omega;
+      scoreSum += omega * sVal;
+    }
+  }
+  conf = Math.round(conf * 1000) / 1000;
+  const globalScore =
+    conf > 0 ? Math.round(clip(scoreSum / conf, 0, 100) * 10) / 10 : null;
+
+  const minSubScore = domainPairs
+    .map(([, s]) => s)
+    .filter((s) => s !== null)
+    .reduce((acc, s) => Math.min(acc, /** @type {number} */ (s)), Infinity);
+
+  let tier = "INSUFFICIENT_DATA";
+  if (globalScore !== null) {
+    if (globalScore < 35) {
+      tier = "RED_OFF_RECOVERY";
+    } else if (
+      globalScore < 50 ||
+      (sAuto !== null && sAuto < 35) ||
+      (sSnc !== null && sSnc < 35)
+    ) {
+      tier = "ORANGE_Z1_SV1";
+    } else if (globalScore < 70 || conf < 0.40 || minSubScore < 45) {
+      tier = "AMBER_ADJUST";
+    } else {
+      tier = "GREEN_NOMINAL";
+    }
+  }
+
+  // --- Verrous durs PHYSIO_RULES.md ---
+  const vetos = [];
+  const triggers = [];
+
+  // (A) Verrou post-kBox
+  const lockedZ1Z2Only =
+    residualStrain48 > 120 ||
+    eRes36 > 120 ||
+    (latestStrengthHours !== null &&
+      latestStrengthHours < 36 &&
+      latestStrengthStrain > 150) ||
+    (latestStrengthHours !== null &&
+      latestStrengthHours < 48 &&
+      latestStrengthTut >= 360 &&
+      muscStressVal !== null &&
+      muscStressVal >= 5 &&
+      physCapVal !== null &&
+      physCapVal <= 1);
+
+  const cautionTempoMax =
+    !lockedZ1Z2Only &&
+    ((residualStrain48 > 65 && residualStrain48 <= 120) ||
+      (latestStrengthHours !== null &&
+        latestStrengthHours < 36 &&
+        latestStrengthTut >= 240));
+
+  const gateEccentric = lockedZ1Z2Only
+    ? "LOCKED_Z1_Z2_ONLY"
+    : cautionTempoMax
+      ? "CAUTION_TEMPO_MAX"
+      : "OPEN";
+  if (gateEccentric !== "OPEN") vetos.push(gateEccentric);
+
+  // (B) Verrou cheville WBLT
+  const wbltBaseStats = resolveBaselineStats(baselineStats60d, "WBLTG");
+  const wbltDStats = resolveBaselineStats(baselineStats60d, "WBLTD");
+  const wbltBaseMin =
+    wbltBaseStats.median !== null && wbltDStats.median !== null
+      ? Math.min(wbltBaseStats.median, wbltDStats.median)
+      : wbltBaseStats.median ?? wbltDStats.median;
+  const wbltDrop7d =
+    wbltMin !== null && wbltBaseMin !== null ? wbltMin - wbltBaseMin : null;
+
+  const asymThreshold = Number(athleteProfile?.wbltAsymAlertCm) || 0.5;
+  const stiffStop = Number(athleteProfile?.ankleStiffnessAlertScore) > 10 ? 15 : 15;
+
+  const ankleStop =
+    (wbltDrop7d !== null && wbltDrop7d < -1.0) ||
+    (raideur !== null && raideur > stiffStop) ||
+    (wbltMin !== null && wbltMin < 10.0) ||
+    (wbltAsym !== null && wbltAsym >= 2.5);
+
+  const ankleWarning =
+    !ankleStop &&
+    ((wbltDrop7d !== null && wbltDrop7d >= -1.0 && wbltDrop7d <= -0.6) ||
+      (wbltAsym !== null && wbltAsym >= asymThreshold) ||
+      (raideur !== null && raideur >= 5 && raideur <= 15) ||
+      (wbltMin !== null && wbltMin >= 10.0 && wbltMin < 11.0));
+
+  const ankleGate = ankleStop
+    ? "ANKLE_WBLT_STOP"
+    : ankleWarning
+      ? "ANKLE_WBLT_WARNING"
+      : "ANKLE_CLEAR";
+  if (ankleGate !== "ANKLE_CLEAR") vetos.push(ankleGate);
+
+  // (C) SNC / SNA critique
+  const rhrDelta =
+    rhrVal !== null && rhrZObj && rhrZObj.n >= 1
+      ? rhrVal - rhrZObj.muEff
+      : null;
+
+  const sncSnaCritical =
+    (hrvZObj !== null && hrvZObj.z <= -1.5) ||
+    (rhrDelta !== null && rhrDelta >= 5.0) ||
+    (hgZObj !== null && hgZObj.z <= -1.5) ||
+    (hgAsymPct !== null && hgAsymPct >= 12.0) ||
+    (sleepSecsVal !== null && sleepSecsVal < 21600) ||
+    (muscStressVal !== null &&
+      muscStressVal >= 5 &&
+      physCapVal !== null &&
+      physCapVal <= 1);
+  if (sncSnaCritical) vetos.push("SNC_SNA_CRITICAL");
+
+  // (D) Saturation corticale & métabolique
+  const frustrationVal = finiteOrNull(prev.FrustrationTilt ?? today.FrustrationTilt);
+  const corticalSaturation =
+    (pvtZObj !== null && pvtZObj.z <= -1.2) ||
+    (lapsesVal !== null && lapsesVal >= 2) ||
+    (stroopZObj !== null && stroopZObj.z <= -1.2) ||
+    (cogZRaw !== null && cogZRaw <= -1.0) ||
+    (cogLoadVal !== null && cogLoadVal >= 30.0) ||
+    (frustrationVal !== null && frustrationVal >= 6) ||
+    (sleepHygNum === 0 && hrvZObj !== null && hrvZObj.z < -0.5);
+  if (corticalSaturation) triggers.push("CORTICAL_SATURATION");
+
+  const glycogenCost =
+    fuelingVal !== null &&
+    fuelingVal <= 1 &&
+    physCapVal !== null &&
+    physCapVal <= 2;
+  if (glycogenCost) triggers.push("GLYCOGEN_INTERNAL_COST");
+
+  const coldBathBlocked =
+    latestStrengthHours !== null && latestStrengthHours < 4.0;
+
+  // Cascade de priorité pour décision opérationnelle finale
+  let effectiveDecision = tier;
+  let maxAllowedIntensityTier = 3;
+  let volumeMultiplier = 1.0;
+
+  if (tier === "RED_OFF_RECOVERY" || sncSnaCritical) {
+    maxAllowedIntensityTier = sncSnaCritical && tier !== "RED_OFF_RECOVERY" ? 1 : 0;
+    volumeMultiplier = tier === "RED_OFF_RECOVERY" ? 0 : 0.6;
+    if (tier === "GREEN_NOMINAL" || tier === "AMBER_ADJUST") {
+      effectiveDecision = "ORANGE_Z1_SV1";
+    }
+  } else if (lockedZ1Z2Only) {
+    maxAllowedIntensityTier = 1;
+    volumeMultiplier = Math.min(volumeMultiplier, 0.85);
+  } else if (tier === "ORANGE_Z1_SV1") {
+    maxAllowedIntensityTier = 1;
+    volumeMultiplier = 0.65;
+  } else if (cautionTempoMax || tier === "AMBER_ADJUST" || glycogenCost) {
+    maxAllowedIntensityTier = 2;
+    volumeMultiplier = tier === "AMBER_ADJUST" ? 0.85 : 0.95;
+  }
+
+  return {
+    score: globalScore,
+    confidence: conf,
+    tier,
+    effectiveDecision,
+    subScores: {
+      auto: sAuto !== null ? Math.round(sAuto * 10) / 10 : null,
+      snc: sSnc !== null ? Math.round(sSnc * 10) / 10 : null,
+      musc: sMusc !== null ? Math.round(sMusc * 10) / 10 : null,
+      meta: sMeta !== null ? Math.round(sMeta * 10) / 10 : null,
+    },
+    zScores: {
+      hrv: hrvZObj ? Math.round(hrvZObj.z * 100) / 100 : null,
+      restingHR: rhrZObj ? Math.round(rhrZObj.z * 100) / 100 : null,
+      sleep: sleepZObj ? Math.round(sleepZObj.z * 100) / 100 : null,
+      pvt: pvtZObj ? Math.round(pvtZObj.z * 100) / 100 : null,
+      stroop: stroopZObj ? Math.round(stroopZObj.z * 100) / 100 : null,
+      handgrip: hgZObj ? Math.round(hgZObj.z * 100) / 100 : null,
+    },
+    strain: {
+      residual36h: Math.round(eRes36 * 10) / 10,
+      residual48h: Math.round(residualStrain48 * 10) / 10,
+      latestStrengthHours:
+        latestStrengthHours !== null ? Math.round(latestStrengthHours * 10) / 10 : null,
+    },
+    gates: {
+      eccentric: gateEccentric,
+      ankle: ankleGate,
+      sncSnaCritical,
+      corticalSaturation,
+      glycogenCost,
+      coldBathBlocked,
+      blockRunAndPlyo: ankleStop || ankleWarning || lockedZ1Z2Only,
+      noIhht: hrvZObj !== null && hrvZObj.z < -2.0,
+    },
+    vetos,
+    triggers,
+    maxAllowedIntensityTier,
+    volumeMultiplier,
+  };
+}
+
+/**
+ * Formule fermée exacte EWMA : budget TSS hebdomadaire pour un `rampRate` cible.
+ * @param {number} ctl
+ * @param {number} rampRate
+ * @returns {number}
+ */
+export function computeWeeklyTssForRampRate(ctl, rampRate) {
+  return 7 * (ctl + rampRate / EWMA_WEEKLY_FACTOR);
+}
+
+/**
+ * Plafond de sécurité `rampRate` selon le CTL courant (`QUANT_MODEL.md` §2.2).
+ * @param {number} ctl
+ * @returns {number}
+ */
+export function getMaxSafeRampRate(ctl) {
+  if (ctl < 50) return 7.0;
+  if (ctl < 80) return 6.0;
+  return 5.0;
+}
+
+/**
+ * Facteur exponentiel d'affûtage `f_vol(u)` (`QUANT_MODEL.md` §2.3).
+ * @param {number} dayIndexInTaper `0 .. durationDays - 1`
+ * @param {number} durationDays
+ * @param {{ aggressive?: boolean }} [options]
+ * @returns {number}
+ */
+export function computeTaperVolumeFactor(
+  dayIndexInTaper,
+  durationDays,
+  { aggressive = false } = {}
+) {
+  const d = Math.max(1, durationDays);
+  const u = clip(dayIndexInTaper, 0, d - 1);
+  const fMin = aggressive ? 0.25 : 0.35;
+  const tau = (aggressive ? 0.24 : 0.32) * d;
+  return fMin + (1 - fMin) * Math.exp(-u / tau);
+}
+
+/**
+ * Simule 7 jours EWMA à charge moyenne constante et vérifie ACWR <= 1.35 et TSB/CTL >= -0.35.
+ */
+function checkWeeklySafetyProjection(ctl0, atl0, weeklyTss) {
+  const dailyLoad = weeklyTss / 7;
+  let ctl = ctl0;
+  let atl = atl0;
+  let maxAcwr = 0;
+  let minTsbRatio = Infinity;
+
+  for (let d = 0; d < 7; d++) {
+    ctl = EWMA_GAMMA_CTL * ctl + (1 - EWMA_GAMMA_CTL) * dailyLoad;
+    atl = EWMA_GAMMA_ATL * atl + (1 - EWMA_GAMMA_ATL) * dailyLoad;
+    const denom = Math.max(ctl, 20);
+    maxAcwr = Math.max(maxAcwr, atl / denom);
+    minTsbRatio = Math.min(minTsbRatio, (ctl - atl) / denom);
+  }
+
+  return {
+    safe: maxAcwr <= 1.35 && minTsbRatio >= -0.35,
+    ctlEnd: ctl,
+    atlEnd: atl,
+    maxAcwr: Math.round(maxAcwr * 1000) / 1000,
+    minTsbRatio: Math.round(minTsbRatio * 1000) / 1000,
+  };
+}
+
+/**
+ * Calcule la trajectoire Macro -> Méso -> Micro et les écarts aux objectifs.
+ */
+export function computeHorizonTrajectory({
+  currentCtl = null,
+  currentAtl = null,
+  goals = [],
+  mesocycles = [],
+  athleteProfile = {},
+  horizonSnapshot = null,
+  nowIso,
+} = {}) {
+  const safeNow = nowIso ? new Date(nowIso) : new Date();
+  const baseDate = Number.isNaN(safeNow.getTime()) ? new Date() : safeNow;
+  const baseYmd = baseDate.toISOString().slice(0, 10);
+
+  const loadEnv =
+    horizonSnapshot?.longTermLoadEnvelope ??
+    horizonSnapshot?.loadEnvelope ??
+    null;
+  const powerCurve =
+    horizonSnapshot?.powerDurationCurve ??
+    horizonSnapshot?.powerCurve ??
+    null;
+  const bio60 =
+    horizonSnapshot?.biomarkers60d ??
+    horizonSnapshot?.baselines60d ??
+    null;
+
+  const ctl0 = Math.max(
+    0,
+    finiteOrNull(currentCtl) ??
+      finiteOrNull(horizonSnapshot?.currentLoad?.ctl) ??
+      finiteOrNull(loadEnv?.currentCtl) ??
+      50
+  );
+  const atl0 = Math.max(
+    0,
+    finiteOrNull(currentAtl) ??
+      finiteOrNull(horizonSnapshot?.currentLoad?.atl) ??
+      finiteOrNull(loadEnv?.currentAtl) ??
+      ctl0
+  );
+
+  const cogLoadMedian = finiteOrNull(bio60?.CogLoadUA?.median) ?? 0;
+  const age = finiteOrNull(athleteProfile?.age) ?? 35;
+  const cycleLength =
+    age >= 45 || ctl0 >= 85 || cogLoadMedian > 50 ? 3 : 4; // 2:1 vs 3:1
+
+  const activeGoals = (Array.isArray(goals) ? goals : []).filter(
+    (g) => g && g.status !== "archived" && g.status !== "completed"
+  );
+
+  // Trouver le prochain événement A ou B daté et valide
+  const datedEvents = activeGoals
+    .filter(
+      (g) =>
+        g.category === "event" &&
+        typeof g.targetDate === "string" &&
+        /^\d{4}-\d{2}-\d{2}$/.test(g.targetDate) &&
+        Number.isFinite(Date.parse(`${g.targetDate}T00:00:00Z`)) &&
+        g.targetDate >= baseYmd
+    )
+    .sort((a, b) => a.targetDate.localeCompare(b.targetDate));
+  const primaryEvent =
+    datedEvents.find((g) => g.priority === "A") ??
+    datedEvents.find((g) => g.priority === "B") ??
+    datedEvents[0] ??
+    null;
+
+  const rawWeeks = primaryEvent
+    ? Math.ceil(
+        (Date.parse(`${primaryEvent.targetDate}T00:00:00Z`) -
+          Date.parse(`${baseYmd}T00:00:00Z`)) /
+          (7 * 86400000)
+      ) + 1
+    : 8;
+  const horizonWeeks = Number.isFinite(rawWeeks)
+    ? Math.max(4, Math.min(16, rawWeeks))
+    : 8;
+
+  const activeMeso =
+    (Array.isArray(mesocycles) ? mesocycles : []).find(
+      (m) => m.status === "active"
+    ) ??
+    mesocycles?.[0] ??
+    null;
+
+  let simCtl = ctl0;
+  let simAtl = atl0;
+  let peakBlockTss = 7 * ctl0;
+  const weeks = [];
+
+  for (let w = 0; w < horizonWeeks; w++) {
+    const weekStart = new Date(baseDate.getTime() + w * 7 * 86400000);
+    const weekEnd = new Date(weekStart.getTime() + 6 * 86400000);
+    const weekStartYmd = weekStart.toISOString().slice(0, 10);
+    const weekEndYmd = weekEnd.toISOString().slice(0, 10);
+
+    let daysToEvent = null;
+    if (primaryEvent?.targetDate) {
+      daysToEvent = Math.round(
+        (Date.parse(`${primaryEvent.targetDate}T00:00:00Z`) -
+          weekStart.getTime()) /
+          86400000
+      );
+    }
+
+    const taperDays =
+      primaryEvent?.priority === "A"
+        ? 14
+        : primaryEvent?.priority === "B"
+          ? 6
+          : 0;
+    const inTaper =
+      taperDays > 0 &&
+      daysToEvent !== null &&
+      daysToEvent >= 0 &&
+      daysToEvent < taperDays + 7;
+    const isDeload = !inTaper && (w + 1) % cycleLength === 0;
+
+    let phase = "BASE";
+    let ifTarget = 0.68;
+    let modelType = activeMeso?.distributionModel?.toUpperCase?.() || "POLARIZED";
+    let plannedRamp = Math.min(4.0, getMaxSafeRampRate(simCtl));
+    let weeklyTss;
+
+    if (inTaper) {
+      phase = "TAPER";
+      ifTarget = 0.76;
+      const uMid = Math.max(0, taperDays - Math.max(1, daysToEvent ?? 3));
+      const factor = computeTaperVolumeFactor(uMid, taperDays);
+      weeklyTss = Math.max(120, Math.round(peakBlockTss * factor));
+    } else if (isDeload) {
+      phase = "DELOAD";
+      ifTarget = 0.64;
+      modelType = "HEALTH";
+      weeklyTss = Math.max(120, Math.round(peakBlockTss * 0.65));
+    } else {
+      if (daysToEvent !== null && daysToEvent <= 28) {
+        phase = "SPECIFIC";
+        ifTarget = 0.74;
+        modelType = "PYRAMIDAL";
+      } else if (daysToEvent !== null && daysToEvent <= 56) {
+        phase = "BUILD";
+        ifTarget = 0.72;
+      }
+
+      const maxSafe = getMaxSafeRampRate(simCtl);
+      let candidateRamp = Math.min(plannedRamp, maxSafe);
+      let candidateTss = computeWeeklyTssForRampRate(simCtl, candidateRamp);
+      let proj = checkWeeklySafetyProjection(simCtl, simAtl, candidateTss);
+
+      while (!proj.safe && candidateRamp > -2.0) {
+        candidateRamp -= 0.5;
+        candidateTss = computeWeeklyTssForRampRate(simCtl, candidateRamp);
+        proj = checkWeeklySafetyProjection(simCtl, simAtl, candidateTss);
+      }
+      plannedRamp = candidateRamp;
+      weeklyTss = Math.max(120, Math.round(candidateTss));
+      peakBlockTss = Math.max(peakBlockTss, weeklyTss);
+    }
+
+    const projFinal = checkWeeklySafetyProjection(simCtl, simAtl, weeklyTss);
+    simCtl = Math.round(projFinal.ctlEnd * 10) / 10;
+    simAtl = Math.round(projFinal.atlEnd * 10) / 10;
+    const durationMinTarget = Math.round(
+      (weeklyTss / (100 * ifTarget * ifTarget)) * 60
+    );
+
+    weeks.push({
+      weekIndex: w,
+      startDate: weekStartYmd,
+      endDate: weekEndYmd,
+      phase,
+      isDeload,
+      inTaper,
+      modelType,
+      targetRampRate: Math.round(plannedRamp * 10) / 10,
+      tssTarget: weeklyTss,
+      durationMinTarget,
+      projectedCtlEnd: simCtl,
+      projectedAtlEnd: simAtl,
+      projectedAcwr: projFinal.maxAcwr,
+    });
+  }
+
+  // Écarts chiffrés aux 3 types d'objectifs
+  const goalGaps = activeGoals.map((goal) => {
+    if (goal.category === "event") {
+      const targetCtl = finiteOrNull(goal.metrics?.targetCtl) ?? ctl0 + 10;
+      return {
+        goalId: goal.id,
+        title: goal.title,
+        category: "event",
+        priority: goal.priority,
+        currentValue: Math.round(ctl0 * 10) / 10,
+        targetValue: targetCtl,
+        gap: Math.round((targetCtl - ctl0) * 10) / 10,
+        unit: "CTL",
+      };
+    }
+    if (goal.category === "physio") {
+      const metricKey = String(goal.metrics?.metric ?? "ftpW");
+      const currentVal =
+        finiteOrNull(athleteProfile?.[metricKey]) ??
+        finiteOrNull(horizonSnapshot?.profile?.[metricKey]) ??
+        (metricKey === "ftpW" ? finiteOrNull(powerCurve?.estimatedFtpW) : null) ??
+        0;
+      const targetVal = finiteOrNull(goal.metrics?.targetValue) ?? currentVal;
+      return {
+        goalId: goal.id,
+        title: goal.title,
+        category: "physio",
+        priority: goal.priority,
+        metric: metricKey,
+        currentValue: currentVal,
+        targetValue: targetVal,
+        gap: Math.round((targetVal - currentVal) * 10) / 10,
+        unit: metricKey === "weightKg" ? "kg" : "W",
+      };
+    }
+    const currentHours =
+      finiteOrNull(horizonSnapshot?.weeklyVolume?.avgWeeklyHours) ??
+      finiteOrNull(loadEnv?.weeklyHoursAvg90d) ??
+      0;
+    const targetHours = finiteOrNull(goal.metrics?.targetWeeklyHours) ?? 8;
+    return {
+      goalId: goal.id,
+      title: goal.title,
+      category: goal.category,
+      priority: goal.priority,
+      currentValue: currentHours,
+      targetValue: targetHours,
+      gap: Math.round((targetHours - currentHours) * 10) / 10,
+      unit: "h/sem",
+    };
+  });
+
+  return {
+    cyclePattern: cycleLength === 3 ? "2:1" : "3:1",
+    currentCtl: Math.round(ctl0 * 10) / 10,
+    currentAtl: Math.round(atl0 * 10) / 10,
+    maxSustainableCtl: finiteOrNull(loadEnv?.maxSustainableCtl),
+    estimatedFtpW: finiteOrNull(
+      powerCurve?.estimatedFtpW ?? horizonSnapshot?.profile?.ftpW
+    ),
+    primaryEvent,
+    currentWeek: weeks[0],
+    weeks,
+    goalGaps,
+  };
+}
+
+/**
+ * Calcule les 7 dates ISO (Lun..Dim) correspondant à une semaine ISO `YYYY-Www`.
+ * @param {string} weekIso
+ * @returns {string[]}
+ */
+export function resolveIsoWeekDates(weekIso) {
+  const match = String(weekIso ?? "").trim().match(/^(\d{4})-W(0[1-9]|[1-4]\d|5[0-3])$/);
+  if (!match) {
+    throw new Error(`Clé de semaine ISO invalide : "${weekIso}".`);
+  }
+  const year = Number(match[1]);
+  const week = Number(match[2]);
+  const jan4 = new Date(Date.UTC(year, 0, 4));
+  const jan4Day = jan4.getUTCDay() || 7;
+  const mondayW1 = new Date(jan4.getTime() - (jan4Day - 1) * 86400000);
+  const mondayTarget = new Date(mondayW1.getTime() + (week - 1) * 7 * 86400000);
+
+  return DAY_KEYS.map((_, idx) =>
+    new Date(mondayTarget.getTime() + idx * 86400000).toISOString().slice(0, 10)
+  );
+}
+
+/**
+ * Solveur déterministe glouton sous contraintes (`QUANT_MODEL.md` §3.4).
+ */
+export function allocateWeeklyPlan(input) {
+  const { targets = {}, days = [], lockedEvents = [], priorContext = {} } = input ?? {};
+  const minRestDays = clip(Math.round(finiteOrNull(targets.minRestDays) ?? 1), 0, 7);
+  const zoneMode = targets.zoneMode ?? "TIZ";
+  const rawRatio = Array.isArray(targets.zoneRatio) && targets.zoneRatio.length === 3
+    ? targets.zoneRatio.map((r, i) => finiteOrNull(r) ?? MODEL_RATIOS.POLARIZED[i])
+    : MODEL_RATIOS.POLARIZED;
+  const [p1, p2, p3] = rawRatio;
+  const safeTssTarget = Math.max(0, finiteOrNull(targets.tssTarget) ?? 0);
+  const safeDurTarget = Math.max(0, finiteOrNull(targets.durationMinTarget) ?? 0);
+  const safeKboxCount = Math.max(0, Math.round(finiteOrNull(targets.kboxCount) ?? 0));
+  const safeMaxTier = clip(Math.round(finiteOrNull(targets.maxAllowedIntensityTier) ?? 3), 0, 3);
+
+  const dayState = (Array.isArray(days) ? days : []).map((d, idx) => {
+    const safeMaxMin = clip(Math.round(finiteOrNull(d?.maxMinutes) ?? 0), 0, 1440);
+    const safeCog = clip(finiteOrNull(d?.cognitiveLoadExpected) ?? 30, 0, 100);
+    const safeHour = clip(Math.round(finiteOrNull(d?.startHourDefault) ?? 18), 0, 23);
+    return {
+      dayIndex: d?.dayIndex ?? idx,
+      dateISO: d?.dateISO,
+      maxMinutes: safeMaxMin,
+      remMinutes: safeMaxMin,
+      allowedSports: new Set(Array.isArray(d?.allowedSports) ? d.allowedSports : ["Ride"]),
+      availableEquipment: new Set(Array.isArray(d?.availableEquipment) ? d.availableEquipment : []),
+      cogLoad: safeCog,
+      startHour: safeHour,
+      events: [],
+      notes: [],
+      tssUsed: 0,
+    };
+  });
+
+  const absHour = (dayIdx, hour = 18) => dayIdx * 24 + hour;
+  const keyHours = [];
+  const tier3Hours = [];
+  const kboxHours = [];
+
+  for (const prev of Array.isArray(priorContext.recentEvents) ? priorContext.recentEvents : []) {
+    if (!prev || typeof prev !== "object") continue;
+    const prevDay = finiteOrNull(prev.dayIndex);
+    if (prevDay === null) continue;
+    const h = absHour(prevDay, finiteOrNull(prev.startHour) ?? 18);
+    if ((finiteOrNull(prev.intensityTier) ?? 0) >= 2) keyHours.push(h);
+    if (prev.intensityTier === 3) tier3Hours.push(h);
+    if (prev.isEccentricKbox) kboxHours.push(h);
+  }
+
+  let tssRem = safeTssTarget;
+  let durRem = safeDurTarget;
+  let hasLongRide = false;
+  let longDayIdx = -1;
+  let placedKbox = 0;
+
+  for (const ev of Array.isArray(lockedEvents) ? lockedEvents : []) {
+    if (!ev || typeof ev !== "object") continue;
+    const ds = dayState[ev.dayIndex];
+    if (!ds) continue;
+    const evDur = clip(Math.round(finiteOrNull(ev.durationMin) ?? 0), 0, 1440);
+    const evTss = Math.max(0, finiteOrNull(ev.tss) ?? 0);
+    const evHour = clip(Math.round(finiteOrNull(ev.startHour) ?? ds.startHour), 0, 23);
+    ds.events.push({ ...ev, durationMin: evDur, tss: evTss, startHour: evHour, locked: true });
+    ds.remMinutes = Math.max(0, ds.remMinutes - evDur);
+    ds.tssUsed += evTss;
+    tssRem -= evTss;
+    durRem -= evDur;
+    const h = absHour(ev.dayIndex, evHour);
+    if ((finiteOrNull(ev.intensityTier) ?? 0) >= 2) keyHours.push(h);
+    if (ev.intensityTier === 3) tier3Hours.push(h);
+    if (ev.isEccentricKbox) {
+      kboxHours.push(h);
+      placedKbox += 1;
+    }
+    if (ev.intensityTier === 1 && evDur >= 90) {
+      hasLongRide = true;
+      longDayIdx = ev.dayIndex;
+    }
+  }
+
+  const ctl0 = Math.max(0, finiteOrNull(priorContext.ctl0) ?? 50);
+  const dailyTssCap = Math.max(1.8 * ctl0 + 40, 0.42 * safeTssTarget);
+  const pickEnduranceSport = (ds) =>
+    ["Ride", "VirtualRide", "Run", "Swim"].find((sp) =>
+      ds.allowedSports.has(sp)
+    ) ?? null;
+
+  // Étape 1 : Sortie Longue Z1
+  if (!hasLongRide && durRem >= 75) {
+    let bestDay = null;
+    let bestScore = -Infinity;
+    for (const ds of dayState) {
+      const sp = pickEnduranceSport(ds);
+      if (!sp || ds.remMinutes < 75) continue;
+      const isWeekend = ds.dayIndex === 5 || ds.dayIndex === 6 ? 1 : 0;
+      const score =
+        ds.remMinutes +
+        45 * isWeekend +
+        5 * (ds.dayIndex === 6 ? 1 : 0) -
+        0.5 * ds.cogLoad;
+      if (score > bestScore) {
+        bestScore = score;
+        bestDay = { ds, sp };
+      }
+    }
+    if (bestDay) {
+      const { ds, sp } = bestDay;
+      const dur = Math.round(
+        Math.min(
+          ds.remMinutes,
+          Math.max(75, Math.min(210, 0.32 * safeDurTarget))
+        )
+      );
+      const tss = Math.round((dur / 60) * 100 * 0.66 * 0.66);
+      ds.events.push({
+        type: "LONG_Z1",
+        sport: sp,
+        intensityTier: 1,
+        durationMin: dur,
+        tss,
+        startHour: ds.startHour,
+        locked: false,
+      });
+      ds.remMinutes -= dur;
+      ds.tssUsed += tss;
+      tssRem -= tss;
+      durRem -= dur;
+      longDayIdx = ds.dayIndex;
+    }
+  }
+
+  // Étape 2 : Séances Clés (plafonnées si maxAllowedIntensityTier < 3)
+  const maxTier = safeMaxTier;
+  const availCardioDays = dayState.filter(
+    (ds) => pickEnduranceSport(ds) && ds.maxMinutes >= 30
+  ).length;
+  const approxSessions = Math.max(3, availCardioDays - minRestDays);
+  const rawKeysTarget =
+    zoneMode === "TIZ"
+      ? Math.round(((p2 + p3) * safeDurTarget) / 22)
+      : Math.round((p2 + p3) * approxSessions);
+  const minAdmissibleKeys =
+    availCardioDays >= 5 && safeTssTarget >= 200 && p2 + p3 >= 0.15 ? 2 : 1;
+  const totalKeysTarget =
+    maxTier <= 1 ? 0 : Math.min(3, Math.max(minAdmissibleKeys, rawKeysTarget));
+
+  const shareZ3 = p2 + p3 > 0 ? p3 / (p2 + p3) : 0.5;
+  const targetZ3 = maxTier >= 3 ? Math.round(totalKeysTarget * shareZ3) : 0;
+  const targetZ2 = maxTier >= 2 ? Math.max(0, totalKeysTarget - targetZ3) : 0;
+  const lockedZ3 = lockedEvents.filter((e) => e.intensityTier === 3).length;
+  const lockedZ2 = lockedEvents.filter((e) => e.intensityTier === 2).length;
+  const nZ3 = Math.max(0, targetZ3 - lockedZ3);
+  const nZ2 = Math.max(0, targetZ2 - lockedZ2);
+  const keyQueue = [
+    ...Array(nZ3).fill({ tier: 3, ifVal: 0.88, durNom: 60, type: "KEY_Z3" }),
+    ...Array(nZ2).fill({ tier: 2, ifVal: 0.80, durNom: 65, type: "KEY_Z2" }),
+  ];
+
+  const kboxWanted = Math.max(0, safeKboxCount - placedKbox);
+  const countFeasibleKboxSlots = (candidateTier3Hours, usedDay, usedDur) => {
+    const validHours = [];
+    for (const o of dayState) {
+      if (
+        !o.allowedSports.has("WeightTraining") ||
+        !o.availableEquipment.has("kbox")
+      ) {
+        continue;
+      }
+      const remAfter = o === usedDay ? o.remMinutes - usedDur : o.remMinutes;
+      if (remAfter < 40) continue;
+      const oh = absHour(o.dayIndex, o.startHour);
+      if (candidateTier3Hours.some((t3) => Math.abs(oh - t3) < 36)) continue;
+      if (kboxHours.some((kb) => Math.abs(oh - kb) < 48)) continue;
+      if (validHours.every((vh) => Math.abs(oh - vh) >= 48)) validHours.push(oh);
+    }
+    return validHours.length;
+  };
+
+  for (const tpl of keyQueue) {
+    if (tssRem < 35) break;
+    let bestDay = null;
+    let bestScore = -Infinity;
+    for (const ds of dayState) {
+      const sp = pickEnduranceSport(ds);
+      if (!sp || ds.remMinutes < 45) continue;
+      const h = absHour(ds.dayIndex, ds.startHour);
+      const durEst = Math.min(tpl.durNom, ds.remMinutes);
+      const tssEst = Math.round((durEst / 60) * 100 * tpl.ifVal * tpl.ifVal);
+      if (ds.tssUsed + tssEst > dailyTssCap) continue;
+      if (keyHours.some((kh) => Math.abs(h - kh) < 48)) continue;
+      if (tpl.tier === 3 && kboxHours.some((kb) => Math.abs(h - kb) < 36)) continue;
+
+      const minKeyGap = keyHours.length
+        ? Math.min(72, ...keyHours.map((kh) => Math.abs(h - kh)))
+        : 72;
+      const kboxShortagePenalty =
+        kboxWanted > 0 &&
+        tpl.tier === 3 &&
+        countFeasibleKboxSlots([...tier3Hours, h], ds, durEst) < kboxWanted
+          ? 120
+          : 0;
+      const score =
+        2.0 * minKeyGap -
+        (ds.dayIndex === longDayIdx ? 45 : 0) -
+        (ds.dayIndex === longDayIdx - 1 ? 45 : 0) -
+        0.4 * ds.cogLoad +
+        20 * (ds.remMinutes / Math.max(1, ds.maxMinutes)) -
+        kboxShortagePenalty;
+      if (score > bestScore) {
+        bestScore = score;
+        bestDay = { ds, sp, h };
+      }
+    }
+    if (bestDay) {
+      const { ds, sp, h } = bestDay;
+      const dur = Math.min(tpl.durNom, ds.remMinutes);
+      const tss = Math.round((dur / 60) * 100 * tpl.ifVal * tpl.ifVal);
+      ds.events.push({
+        type: tpl.type,
+        sport: sp,
+        intensityTier: tpl.tier,
+        durationMin: dur,
+        tss,
+        startHour: ds.startHour,
+        locked: false,
+      });
+      ds.remMinutes -= dur;
+      ds.tssUsed += tss;
+      tssRem -= tss;
+      durRem -= dur;
+      keyHours.push(h);
+      if (tpl.tier === 3) tier3Hours.push(h);
+    }
+  }
+
+  // Étape 3 : Renforcement Excentrique kBox (>= 36h de tier 3, >= 48h entre kBox)
+  for (let k = 0; k < kboxWanted; k++) {
+    let bestDay = null;
+    let bestScore = -Infinity;
+    for (const ds of dayState) {
+      if (
+        !ds.allowedSports.has("WeightTraining") ||
+        !ds.availableEquipment.has("kbox")
+      ) {
+        continue;
+      }
+      if (ds.remMinutes < 40) continue;
+      const h = absHour(ds.dayIndex, ds.startHour);
+      if (tier3Hours.some((t3) => Math.abs(h - t3) < 36)) continue;
+      if (kboxHours.some((kb) => Math.abs(h - kb) < 48)) continue;
+      const minT3Gap = tier3Hours.length
+        ? Math.min(...tier3Hours.map((t3) => Math.abs(h - t3)))
+        : 72;
+      const isPostKeyDay = keyHours.some((kh) => h - kh >= 18 && h - kh <= 30)
+        ? 1
+        : 0;
+      const score =
+        1.5 * minT3Gap +
+        15 * isPostKeyDay -
+        (ds.dayIndex === longDayIdx - 1 ? 20 : 0) -
+        0.2 * ds.cogLoad;
+      if (score > bestScore) {
+        bestScore = score;
+        bestDay = { ds, h };
+      }
+    }
+    if (bestDay) {
+      const { ds, h } = bestDay;
+      const dur = Math.min(45, ds.remMinutes);
+      const tss = 33;
+      ds.events.push({
+        type: "KBOX_STRENGTH",
+        sport: "WeightTraining",
+        intensityTier: 0,
+        isEccentricKbox: true,
+        eccentricStrainEst: 140,
+        durationMin: dur,
+        tss,
+        startHour: ds.startHour,
+        locked: false,
+      });
+      ds.remMinutes -= dur;
+      ds.tssUsed += tss;
+      tssRem -= tss;
+      durRem -= dur;
+      kboxHours.push(h);
+    }
+  }
+
+  // Étape 4 : Remplissage Endurance Z1 & Calibration TSS
+  const restCandidates = [...dayState]
+    .filter((ds) => ds.events.length === 0)
+    .sort(
+      (a, b) =>
+        a.maxMinutes - b.maxMinutes ||
+        b.cogLoad - a.cogLoad ||
+        a.dayIndex - b.dayIndex
+    );
+  const restDaysSet = new Set(
+    restCandidates.slice(0, minRestDays).map((ds) => ds.dayIndex)
+  );
+
+  while (tssRem > 15) {
+    let bestDay = null;
+    let bestScore = -Infinity;
+    for (const ds of dayState) {
+      if (restDaysSet.has(ds.dayIndex)) continue;
+      const sp = pickEnduranceSport(ds);
+      if (
+        !sp ||
+        ds.remMinutes < 30 ||
+        ds.events.some((e) => e.intensityTier >= 1)
+      ) {
+        continue;
+      }
+      if (ds.tssUsed + 22 > dailyTssCap) continue;
+      const score = ds.remMinutes - 0.3 * ds.cogLoad;
+      if (score > bestScore) {
+        bestScore = score;
+        bestDay = { ds, sp };
+      }
+    }
+    if (!bestDay) break;
+    const { ds, sp } = bestDay;
+    const maxAllowedTss = Math.max(0, dailyTssCap - ds.tssUsed);
+    const neededMin = Math.round(
+      (Math.min(tssRem, maxAllowedTss) / (100 * 0.65 * 0.65)) * 60
+    );
+    const dur = Math.max(30, Math.min(90, ds.remMinutes, neededMin));
+    const tss = Math.round((dur / 60) * 100 * 0.65 * 0.65);
+    ds.events.push({
+      type: "EASY_Z1",
+      sport: sp,
+      intensityTier: 1,
+      durationMin: dur,
+      tss,
+      startHour: ds.startHour,
+      locked: false,
+    });
+    ds.remMinutes -= dur;
+    ds.tssUsed += tss;
+    tssRem -= tss;
+    durRem -= dur;
+  }
+
+  if (Math.abs(tssRem) > 10) {
+    const z1RatePerMin = (100 * 0.65 * 0.65) / 60;
+    for (const ds of dayState) {
+      if (Math.abs(tssRem) <= 5) break;
+      const ev = ds.events.find((e) => !e.locked && e.intensityTier === 1);
+      if (!ev) continue;
+      const maxAddMin = Math.min(
+        ds.remMinutes,
+        Math.floor((dailyTssCap - ds.tssUsed) / z1RatePerMin)
+      );
+      const minSubMin = Math.max(0, ev.durationMin - 30);
+      const desiredDeltaMin = Math.round(tssRem / z1RatePerMin);
+      const deltaMin =
+        desiredDeltaMin > 0
+          ? Math.min(maxAddMin, Math.round(ev.durationMin * 0.25), desiredDeltaMin)
+          : -Math.min(minSubMin, Math.round(ev.durationMin * 0.20), -desiredDeltaMin);
+      if (deltaMin !== 0) {
+        const deltaTss = Math.round(deltaMin * z1RatePerMin);
+        ev.durationMin += deltaMin;
+        ev.tss += deltaTss;
+        ds.remMinutes -= deltaMin;
+        ds.tssUsed += deltaTss;
+        tssRem -= deltaTss;
+        durRem -= deltaMin;
+      }
+    }
+  }
+
+  // Étape 5 : Briques NOTE hors-charge
+  for (const ds of dayState) {
+    const hasHiit = ds.events.some((e) => e.intensityTier === 3);
+    const hasKbox = ds.events.some((e) => e.isEccentricKbox);
+    const hasRun = ds.events.some((e) => e.sport === "Run");
+    const isOff = ds.events.length === 0;
+
+    if (hasHiit) {
+      ds.notes.push({
+        archetypeId: "AUTONOMIC_RECOVERY",
+        mode: "post_hiit",
+        hoursSinceStrength: hasKbox ? 2 : 24,
+        reason: hasKbox
+          ? "Post-HIIT sans froid (<4h kBox)"
+          : "Clairance vagale post-HIIT",
+      });
+    }
+    if (hasKbox && !hasHiit) {
+      ds.notes.push({
+        archetypeId: "AUTONOMIC_RECOVERY",
+        mode: "vagal",
+        hoursSinceStrength: 1,
+        reason: "Préservation mTORC1 (zéro froid <4h)",
+      });
+    }
+    if (ds.cogLoad >= 65) {
+      ds.notes.push({
+        archetypeId: "MENTAL_JITAI",
+        mode: "cns_decomp",
+        reason: "Tampon stress cognitif élevé (NSDR / 0.1 Hz)",
+      });
+      ds.notes.push({
+        archetypeId: "ANKLE_THORACIC_MOBILITY",
+        mode: "EXPRESS",
+        reason: "Décompression T6-T7 post-charge bureau",
+      });
+    }
+    if (hasRun || ds.dayIndex === longDayIdx + 1) {
+      ds.notes.push({
+        archetypeId: "ANKLE_THORACIC_MOBILITY",
+        mode: "WBLT_ONLY",
+        reason: "Drainage & dorsiflexion WBLT (wblt-ankle-pwa)",
+      });
+    }
+    if (isOff) {
+      ds.notes.push({
+        archetypeId: "AUTONOMIC_RECOVERY",
+        mode: "vagal",
+        reason: "Perfusion microvasculaire jour OFF",
+      });
+    }
+  }
+
+  const totalTss = dayState.reduce((acc, d) => acc + d.tssUsed, 0);
+  const totalMinutes = dayState.reduce(
+    (acc, d) => acc + d.events.reduce((s, e) => s + e.durationMin, 0),
+    0
+  );
+  const warnings = [];
+  if (kboxHours.length < safeKboxCount) {
+    warnings.push(`KBOX_PARTIAL:${kboxHours.length}/${safeKboxCount}`);
+  }
+  if (Math.abs(totalTss - safeTssTarget) > Math.max(25, 0.12 * safeTssTarget)) {
+    warnings.push(`TSS_DEVIATION:${totalTss - safeTssTarget}`);
+  }
+
+  return {
+    days: dayState,
+    summary: {
+      totalTss,
+      tssDelta: totalTss - safeTssTarget,
+      totalMinutes,
+      durationDelta: totalMinutes - safeDurTarget,
+      kboxPlaced: kboxHours.length,
+      keysPlaced: keyHours.length,
+      warnings,
+    },
+  };
+}
+
+/**
+ * Génère le brouillon hebdomadaire complet compilé (`WORKOUT` + `NOTE`) pour une semaine ISO.
+ */
+export function generateWeeklyDraft({
+  weekIso,
+  trajectoryContext = null,
+  availabilityTemplate = null,
+  readinessResult = null,
+  existingRemoteEvents = [],
+  athleteProfile = {},
+  sisterAppUrls = DEFAULT_SISTER_APP_URLS,
+  distributionMode = "TIZ",
+  modelType = "POLARIZED",
+  priorContext = {},
+} = {}) {
+  const weekDates = resolveIsoWeekDates(weekIso);
+  const blockRun = Boolean(readinessResult?.gates?.blockRunAndPlyo);
+  const ankleStop = readinessResult?.gates?.ankle === "ANKLE_WBLT_STOP";
+  const ankleWarn = readinessResult?.gates?.ankle === "ANKLE_WBLT_WARNING";
+
+  const daysInput = weekDates.map((dateISO, idx) => {
+    const dayTpl = availabilityTemplate?.days?.[DAY_KEYS[idx]] ?? {};
+    const rawSports = Array.isArray(dayTpl.allowedSports) && dayTpl.allowedSports.length
+      ? [...dayTpl.allowedSports]
+      : ["Ride", "WeightTraining"];
+    const allowedSports = blockRun
+      ? rawSports.map((sp) => (sp === "Run" ? "Ride" : sp))
+      : rawSports;
+    const eqObj = dayTpl.equipment ?? { ht: true, kbox: true, outdoor: true };
+    const availableEquipment = [];
+    if (eqObj.ht) availableEquipment.push("ht");
+    if (eqObj.kbox) availableEquipment.push("kbox");
+    if (eqObj.outdoor) availableEquipment.push("outdoor");
+
+    const availMin = finiteOrNull(dayTpl.availableMinutes);
+    const cogExp = finiteOrNull(dayTpl.cognitiveLoadExpected);
+    return {
+      dayIndex: idx,
+      dateISO,
+      maxMinutes:
+        availMin !== null
+          ? clip(Math.round(availMin), 0, 1440)
+          : idx >= 5
+            ? 150
+            : 75,
+      allowedSports: [...new Set(allowedSports)],
+      availableEquipment,
+      cognitiveLoadExpected: cogExp !== null ? clip(cogExp, 0, 100) : 35,
+      startHourDefault: idx >= 5 ? 9 : 18,
+    };
+  });
+
+  // Extraire les événements distants verrouillés (tout sauf `webplanner:*`)
+  const lockedEvents = [];
+  for (const ev of Array.isArray(existingRemoteEvents) ? existingRemoteEvents : []) {
+    if (!ev || typeof ev !== "object") continue;
+    const extId = typeof ev.external_id === "string" ? ev.external_id.trim() : "";
+    if (extId.startsWith("webplanner:")) continue;
+    const datePart = String(ev.start_date_local ?? "").slice(0, 10);
+    const dayIndex = weekDates.indexOf(datePart);
+    if (dayIndex === -1) continue;
+    const rawMoving = finiteOrNull(ev.moving_time);
+    const durMin = clip(
+      Math.round((rawMoving !== null && rawMoving > 0 ? rawMoving : 3600) / 60),
+      15,
+      1440
+    );
+    const rawLoad = finiteOrNull(ev.icu_training_load);
+    const tssVal = Math.max(
+      0,
+      Math.round(rawLoad !== null ? rawLoad : estimateTss(durMin, 0.72))
+    );
+    const hourMatch = String(ev.start_date_local ?? "").match(/T(\d{2})/);
+    const startHour = hourMatch ? clip(Number(hourMatch[1]), 0, 23) : 9;
+    const sport =
+      typeof ev.type === "string" && ev.type.trim() ? ev.type.trim() : "Ride";
+    lockedEvents.push({
+      id: ev.id,
+      external_id: extId || null,
+      name: typeof ev.name === "string" && ev.name.trim() ? ev.name : "Événement manuel",
+      sport,
+      type: sport,
+      category: ev.category ?? "WORKOUT",
+      dayIndex,
+      startHour,
+      durationMin: durMin,
+      moving_time: durMin * 60,
+      tss: tssVal,
+      icu_training_load: tssVal,
+      intensityTier: ev.category === "RACE_A" ? 3 : 1,
+      isEccentricKbox: sport === "WeightTraining",
+      locked: true,
+    });
+  }
+
+  const currentWeekTraj = trajectoryContext?.currentWeek ?? {};
+  const ratio =
+    MODEL_RATIOS[String(modelType).toUpperCase()] ?? MODEL_RATIOS.POLARIZED;
+  const volMult = clip(finiteOrNull(readinessResult?.volumeMultiplier) ?? 1.0, 0, 1.5);
+
+  const rawBaseTss = finiteOrNull(currentWeekTraj.tssTarget);
+  const baseTss = rawBaseTss !== null && rawBaseTss > 0 ? rawBaseTss : 340;
+  const rawBaseDur = finiteOrNull(currentWeekTraj.durationMinTarget);
+  const baseDur = rawBaseDur !== null && rawBaseDur > 0 ? rawBaseDur : 420;
+  const safeMaxTier = clip(
+    Math.round(finiteOrNull(readinessResult?.maxAllowedIntensityTier) ?? 3),
+    0,
+    3
+  );
+  const safeCtl0 = Math.max(0, finiteOrNull(trajectoryContext?.currentCtl) ?? 50);
+
+  const solved = allocateWeeklyPlan({
+    targets: {
+      tssTarget: Math.round(baseTss * volMult),
+      durationMinTarget: Math.round(baseDur * volMult),
+      zoneMode: distributionMode,
+      zoneRatio: ratio,
+      kboxCount:
+        readinessResult?.tier === "RED_OFF_RECOVERY" ||
+        readinessResult?.gates?.sncSnaCritical
+          ? 0
+          : 2,
+      minRestDays: 1,
+      maxAllowedIntensityTier: safeMaxTier,
+    },
+    days: daysInput,
+    lockedEvents,
+    priorContext: {
+      ctl0: safeCtl0,
+      ...priorContext,
+    },
+  });
+
+  // Compilation finale via workoutBuilder.js
+  const sessions = [];
+  for (const ds of solved.days) {
+    let slotCounter = 0;
+    for (const ev of ds.events) {
+      if (ev.locked) {
+        sessions.push({
+          ...ev,
+          date: ds.dateISO,
+          start_date_local: `${ds.dateISO}T${String(ev.startHour ?? 9).padStart(2, "0")}:00:00`,
+          lockedManual: true,
+        });
+        continue;
+      }
+
+      slotCounter += 1;
+      const compiled = buildWorkoutFromArchetype(ev.type, {
+        sport: ev.sport,
+        durationMin: ev.durationMin,
+        ankleWarning: ankleStop || ankleWarn,
+        athleteProfile,
+        sisterAppUrls,
+      });
+
+      const slotSlug = `${ev.type.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${slotCounter}`;
+      sessions.push({
+        ...compiled,
+        date: ds.dateISO,
+        slot: slotSlug,
+        start_date_local: `${ds.dateISO}T${String(ev.startHour ?? 18).padStart(2, "0")}:00:00`,
+        external_id: `webplanner:${ds.dateISO}:${slotSlug}`,
+        intensityTier: ev.intensityTier,
+        isEccentricKbox: Boolean(ev.isEccentricKbox),
+        lockedManual: false,
+      });
+    }
+
+    // Injection éventuelle WBLT si alerte cheville
+    if (ankleStop || ankleWarn) {
+      ds.notes.push({
+        archetypeId: "ANKLE_THORACIC_MOBILITY",
+        mode: "WBLT_ONLY",
+        reason: `Protocole cheville (${readinessResult?.gates?.ankle})`,
+      });
+    }
+
+    let noteCounter = 0;
+    for (const noteSpec of ds.notes) {
+      noteCounter += 1;
+      const compiledNote = buildWorkoutFromArchetype(noteSpec.archetypeId, {
+        mode: noteSpec.mode,
+        hoursSinceStrength: noteSpec.hoursSinceStrength,
+        athleteProfile,
+        sisterAppUrls,
+      });
+      const slotSlug = `note-${noteCounter}`;
+      sessions.push({
+        ...compiledNote,
+        date: ds.dateISO,
+        slot: slotSlug,
+        start_date_local: `${ds.dateISO}T20:00:00`,
+        external_id: `webplanner:${ds.dateISO}:${slotSlug}`,
+        reason: noteSpec.reason,
+        lockedManual: false,
+      });
+    }
+  }
+
+  return {
+    weekKey: weekIso,
+    status: "draft",
+    modelType,
+    distributionMode,
+    sessions,
+    summary: solved.summary,
+  };
+}
+
+/**
+ * Recalibre J0 (et J+1 si veto actif) d'un brouillon existant sans modifier
+ * les jours passés ni les séances verrouillées.
+ */
+export function recalibrateDraftForToday({
+  weeklyDraft,
+  todayIso,
+  readinessResult,
+  athleteProfile = {},
+  sisterAppUrls = DEFAULT_SISTER_APP_URLS,
+} = {}) {
+  if (!weeklyDraft || !Array.isArray(weeklyDraft.sessions)) {
+    throw new Error("Brouillon hebdomadaire invalide pour recalibration.");
+  }
+
+  const rawToday = String(todayIso ?? "").slice(0, 10);
+  const parsedToday = /^\d{4}-\d{2}-\d{2}$/.test(rawToday)
+    ? new Date(`${rawToday}T00:00:00Z`)
+    : new Date();
+  const safeTodayDate = Number.isNaN(parsedToday.getTime()) ? new Date() : parsedToday;
+  const today = safeTodayDate.toISOString().slice(0, 10);
+  const tomorrowDate = new Date(safeTodayDate.getTime() + 86400000);
+  const tomorrow = tomorrowDate.toISOString().slice(0, 10);
+
+  const changes = [];
+  const nextSessions = [];
+
+  const blockRun = Boolean(readinessResult?.gates?.blockRunAndPlyo);
+  const maxTier = clip(
+    Math.round(finiteOrNull(readinessResult?.maxAllowedIntensityTier) ?? 3),
+    0,
+    3
+  );
+  const volMult = clip(finiteOrNull(readinessResult?.volumeMultiplier) ?? 1.0, 0, 1.5);
+
+  for (const session of weeklyDraft.sessions) {
+    const sDate = String(session.date ?? session.start_date_local ?? "").slice(0, 10);
+
+    // Ne jamais modifier le passé, les séances verrouillées, ni J+2..J+6
+    if (
+      session.lockedManual ||
+      session.locked ||
+      sDate < today ||
+      (sDate !== today && sDate !== tomorrow)
+    ) {
+      nextSessions.push(session);
+      continue;
+    }
+
+    // Sur J+1 : n'intervenir que si veto dur (course bloquée ou tier > maxTier)
+    if (sDate === tomorrow) {
+      const needsTomorrowCap =
+        (session.type === "Run" && blockRun) ||
+        ((session.intensityTier ?? 0) > maxTier && maxTier <= 1);
+      if (!needsTomorrowCap || session.category === "NOTE") {
+        nextSessions.push(session);
+        continue;
+      }
+    }
+
+    if (session.category === "NOTE") {
+      nextSessions.push(session);
+      continue;
+    }
+
+    // Jour J0 (ou J+1 bloqué par veto dur)
+    if (sDate === today && (maxTier === 0 || readinessResult?.tier === "RED_OFF_RECOVERY")) {
+      const recoveryNote = buildWorkoutFromArchetype("AUTONOMIC_RECOVERY", {
+        mode: readinessResult?.gates?.noIhht ? "hrv_low" : "vagal",
+        hoursSinceStrength: readinessResult?.strain?.latestStrengthHours ?? 24,
+        athleteProfile,
+        sisterAppUrls,
+      });
+      const replacement = {
+        ...recoveryNote,
+        date: sDate,
+        slot: session.slot ?? "recov-j0",
+        start_date_local: `${sDate}T18:00:00`,
+        external_id: session.external_id ?? `webplanner:${sDate}:recov-j0`,
+        lockedManual: false,
+      };
+      changes.push({
+        date: sDate,
+        external_id: replacement.external_id,
+        beforeName: session.name,
+        afterName: replacement.name,
+        beforeTss: session.icu_training_load ?? 0,
+        afterTss: 0,
+        reason: `Bascule OFF cardio (${readinessResult?.tier})`,
+      });
+      nextSessions.push(replacement);
+      continue;
+    }
+
+    let targetArchetype = session.archetypeId ?? "ENDURANCE_SV1";
+    let targetSport = session.type ?? "Ride";
+    const baseSessionDur = finiteOrNull(session.durationMin) ?? 45;
+    let targetDur = Math.max(25, Math.round(baseSessionDur * volMult));
+    let reason = `Ajustement readiness (${readinessResult?.effectiveDecision})`;
+
+    if (targetSport === "Run" && blockRun) {
+      targetSport = "Ride";
+      targetArchetype = "ENDURANCE_SV1";
+      reason = `Substitution Run -> Ride (${readinessResult?.gates?.ankle})`;
+    }
+
+    if ((session.intensityTier ?? 0) > maxTier) {
+      targetArchetype = maxTier === 2 ? "TEMPO_SST" : "ENDURANCE_SV1";
+      reason = `Plafonnement intensité tier <= ${maxTier}`;
+    }
+
+    if (
+      targetArchetype === session.archetypeId &&
+      targetSport === session.type &&
+      targetDur === session.durationMin
+    ) {
+      nextSessions.push(session);
+      continue;
+    }
+
+    const recompiled = buildWorkoutFromArchetype(targetArchetype, {
+      sport: targetSport,
+      durationMin: targetDur,
+      ankleWarning: blockRun,
+      athleteProfile,
+      sisterAppUrls,
+    });
+    const updated = {
+      ...recompiled,
+      date: sDate,
+      slot: session.slot,
+      start_date_local: session.start_date_local,
+      external_id: session.external_id,
+      intensityTier: Math.min(session.intensityTier ?? 1, maxTier),
+      lockedManual: false,
+    };
+
+    changes.push({
+      date: sDate,
+      external_id: updated.external_id,
+      beforeName: session.name,
+      afterName: updated.name,
+      beforeTss: session.icu_training_load ?? 0,
+      afterTss: updated.icu_training_load ?? 0,
+      reason,
+    });
+    nextSessions.push(updated);
+  }
+
+  return {
+    updatedDraft: {
+      ...weeklyDraft,
+      status: changes.length > 0 ? "modified" : weeklyDraft.status,
+      sessions: nextSessions,
+    },
+    diffSummary: {
+      changedCount: changes.length,
+      changedDays: [...new Set(changes.map((c) => c.date))],
+      changes,
+    },
+  };
+}

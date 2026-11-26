@@ -1,0 +1,674 @@
+{
+  "source": "duckdb_long_term",
+  "generatedAt": "2026-11-26T17:10:18.660741Z",
+  "windowDays": 379,
+  "baselineDays": 60,
+  "activitiesCount": 320,
+  "wellnessDaysCount": 16,
+  "profile": {
+    "weightKg": null,
+    "ftpW": 388.22827
+  },
+  "currentLoad": {
+    "date": "2026-11-25",
+    "ctl": 75.27,
+    "atl": 83.17,
+    "tsb": -7.9,
+    "rampRate": 3.55
+  },
+  "biomarkers60d": {
+    "hrv": {
+      "count": 13,
+      "median": 71.0,
+      "mad": 9.0,
+      "sigmaHat": 13.34,
+      "min": 47.0,
+      "max": 91.0,
+      "latest": 64.0
+    },
+    "restingHR": {
+      "count": 13,
+      "median": 44.0,
+      "mad": 1.0,
+      "sigmaHat": 1.48,
+      "min": 40.0,
+      "max": 50.0,
+      "latest": 44.0
+    },
+    "sleepHours": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "CognitiveZ": {
+      "count": 2,
+      "median": 0.0,
+      "mad": 0.0,
+      "sigmaHat": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "latest": 0.0
+    },
+    "PvtMedian": {
+      "count": 2,
+      "median": 292.5,
+      "mad": 6.5,
+      "sigmaHat": 9.64,
+      "min": 286.0,
+      "max": 299.0,
+      "latest": 299.0
+    },
+    "PvtLapses": {
+      "count": 2,
+      "median": 2.0,
+      "mad": 0.0,
+      "sigmaHat": 0.0,
+      "min": 2.0,
+      "max": 2.0,
+      "latest": 2.0
+    },
+    "StroopIES": {
+      "count": 2,
+      "median": 1313.0,
+      "mad": 8.0,
+      "sigmaHat": 11.86,
+      "min": 1305.0,
+      "max": 1321.0,
+      "latest": 1321.0
+    },
+    "HandgripGauche": {
+      "count": 3,
+      "median": 49.2,
+      "mad": 0.8,
+      "sigmaHat": 1.19,
+      "min": 47.8,
+      "max": 50.0,
+      "latest": 47.8
+    },
+    "HandgripDroit": {
+      "count": 3,
+      "median": 49.0,
+      "mad": 0.2,
+      "sigmaHat": 0.3,
+      "min": 48.8,
+      "max": 51.1,
+      "latest": 48.8
+    },
+    "CogLoadUA": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "OverallStress": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "MuscularStress": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "PhysicalCap": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "WBLTAsym": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "RaideurCheville": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "EccentricStrainIndex": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "WBLTG": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "WBLTD": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "EveningSrpe": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "CogHours": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "MentalDemand": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "FrustrationTilt": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "EmotionalBalance": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "FuelingRecov": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "SleepHygiene": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    }
+  },
+  "biomarkers180d": {
+    "hrv": {
+      "count": 13,
+      "median": 71.0,
+      "mad": 9.0,
+      "sigmaHat": 13.34,
+      "min": 47.0,
+      "max": 91.0,
+      "latest": 64.0
+    },
+    "restingHR": {
+      "count": 13,
+      "median": 44.0,
+      "mad": 1.0,
+      "sigmaHat": 1.48,
+      "min": 40.0,
+      "max": 50.0,
+      "latest": 44.0
+    },
+    "sleepHours": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "CognitiveZ": {
+      "count": 2,
+      "median": 0.0,
+      "mad": 0.0,
+      "sigmaHat": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "latest": 0.0
+    },
+    "PvtMedian": {
+      "count": 2,
+      "median": 292.5,
+      "mad": 6.5,
+      "sigmaHat": 9.64,
+      "min": 286.0,
+      "max": 299.0,
+      "latest": 299.0
+    },
+    "PvtLapses": {
+      "count": 2,
+      "median": 2.0,
+      "mad": 0.0,
+      "sigmaHat": 0.0,
+      "min": 2.0,
+      "max": 2.0,
+      "latest": 2.0
+    },
+    "StroopIES": {
+      "count": 2,
+      "median": 1313.0,
+      "mad": 8.0,
+      "sigmaHat": 11.86,
+      "min": 1305.0,
+      "max": 1321.0,
+      "latest": 1321.0
+    },
+    "HandgripGauche": {
+      "count": 3,
+      "median": 49.2,
+      "mad": 0.8,
+      "sigmaHat": 1.19,
+      "min": 47.8,
+      "max": 50.0,
+      "latest": 47.8
+    },
+    "HandgripDroit": {
+      "count": 3,
+      "median": 49.0,
+      "mad": 0.2,
+      "sigmaHat": 0.3,
+      "min": 48.8,
+      "max": 51.1,
+      "latest": 48.8
+    },
+    "CogLoadUA": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "OverallStress": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "MuscularStress": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "PhysicalCap": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "WBLTAsym": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "RaideurCheville": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "EccentricStrainIndex": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "WBLTG": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "WBLTD": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "EveningSrpe": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "CogHours": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "MentalDemand": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "FrustrationTilt": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "EmotionalBalance": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "FuelingRecov": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    },
+    "SleepHygiene": {
+      "count": 0,
+      "median": null,
+      "mad": null,
+      "sigmaHat": null,
+      "min": null,
+      "max": null,
+      "latest": null
+    }
+  },
+  "longTermLoadEnvelope": {
+    "currentCtl": 75.27,
+    "currentAtl": 83.17,
+    "currentTsb": -7.9,
+    "maxSustainableCtl": 127.78,
+    "p90WeeklyRampRate": 10.1,
+    "weeklyHoursAvg90d": 20.83,
+    "weeklyTssAvg90d": 850.0,
+    "threeZoneDistribution": {
+      "ltSv1Pct": 85.76,
+      "sv1ToSv2Pct": 12.97,
+      "gtSv2Pct": 1.27,
+      "ltSv1Hours": 708.13,
+      "sv1ToSv2Hours": 107.06,
+      "gtSv2Hours": 10.5,
+      "totalClassifiedHours": 825.69,
+      "method": "mixed"
+    },
+    "decouplingTrend": {
+      "sampleCount": 112,
+      "recentAvg30d": 1.95,
+      "baselineAvg180d": 4.06,
+      "deltaPct": -2.1,
+      "slopePer30d": -1.464
+    }
+  },
+  "weeklyVolume": {
+    "totalActivities90d": 83,
+    "avgWeeklyHours": 20.83,
+    "avgWeeklyLoad": 850.0,
+    "sessionsByType": {
+      "Ride": 75,
+      "VirtualRide": 8
+    },
+    "bySport": [
+      {
+        "sport": "Ride",
+        "sessionsCount": 75,
+        "totalHours": 262.88,
+        "totalTss": 10803.0,
+        "avgWeeklyHours": 20.45,
+        "avgWeeklyTss": 840.2,
+        "pctTotalTime": 98.2
+      },
+      {
+        "sport": "VirtualRide",
+        "sessionsCount": 8,
+        "totalHours": 4.93,
+        "totalTss": 126.0,
+        "avgWeeklyHours": 0.38,
+        "avgWeeklyTss": 9.8,
+        "pctTotalTime": 1.8
+      }
+    ]
+  },
+  "powerDurationCurve": {
+    "sport": "Ride",
+    "durationsSec": [
+      5,
+      60,
+      300,
+      1200,
+      3600
+    ],
+    "curve90d": {
+      "5s": 1148.0,
+      "1m": 681.0,
+      "5m": 443.0,
+      "20m": 367.0,
+      "60m": 306.0
+    },
+    "curve365d": {
+      "5s": 1258.0,
+      "1m": 681.0,
+      "5m": 464.0,
+      "20m": 440.0,
+      "60m": 372.0
+    },
+    "curveAllTime": {
+      "5s": 1258.0,
+      "1m": 681.0,
+      "5m": 464.0,
+      "20m": 440.0,
+      "60m": 372.0
+    },
+    "estimatedFtpW": 388.2,
+    "estimatedWkg": null
+  },
+  "thresholdHistory": [
+    {
+      "date": "2025-11",
+      "ftpW": 380.0,
+      "eftpW": 407.0,
+      "cpW": 300.0,
+      "wPrimeJ": 25174.0,
+      "wKg": null
+    },
+    {
+      "date": "2025-12",
+      "ftpW": 380.0,
+      "eftpW": 407.0,
+      "cpW": 380.0,
+      "wPrimeJ": 32821.0,
+      "wKg": null
+    },
+    {
+      "date": "2026-01",
+      "ftpW": 380.0,
+      "eftpW": 404.0,
+      "cpW": 402.0,
+      "wPrimeJ": 35055.0,
+      "wKg": null
+    },
+    {
+      "date": "2026-02",
+      "ftpW": 380.0,
+      "eftpW": 396.0,
+      "cpW": 393.0,
+      "wPrimeJ": 34247.0,
+      "wKg": null
+    },
+    {
+      "date": "2026-03",
+      "ftpW": 380.0,
+      "eftpW": 387.0,
+      "cpW": 396.0,
+      "wPrimeJ": 34578.0,
+      "wKg": null
+    },
+    {
+      "date": "2026-04",
+      "ftpW": 380.0,
+      "eftpW": 382.0,
+      "cpW": 341.0,
+      "wPrimeJ": 29899.0,
+      "wKg": null
+    },
+    {
+      "date": "2026-05",
+      "ftpW": 380.0,
+      "eftpW": 380.0,
+      "cpW": 378.0,
+      "wPrimeJ": 32656.0,
+      "wKg": null
+    },
+    {
+      "date": "2026-06",
+      "ftpW": 380.0,
+      "eftpW": 421.0,
+      "cpW": 412.0,
+      "wPrimeJ": 35963.0,
+      "wKg": null
+    },
+    {
+      "date": "2026-07",
+      "ftpW": 371.0,
+      "eftpW": null,
+      "cpW": 363.0,
+      "wPrimeJ": 31163.0,
+      "wKg": null
+    },
+    {
+      "date": "2026-08",
+      "ftpW": 380.0,
+      "eftpW": 404.0,
+      "cpW": 340.0,
+      "wPrimeJ": 29874.0,
+      "wKg": null
+    },
+    {
+      "date": "2026-09",
+      "ftpW": 380.0,
+      "eftpW": 402.0,
+      "cpW": 394.0,
+      "wPrimeJ": 34413.0,
+      "wKg": null
+    },
+    {
+      "date": "2026-10",
+      "ftpW": 380.0,
+      "eftpW": 400.0,
+      "cpW": 347.0,
+      "wPrimeJ": 30014.0,
+      "wKg": null
+    },
+    {
+      "date": "2026-11",
+      "ftpW": 331.0,
+      "eftpW": 392.5,
+      "cpW": 324.0,
+      "wPrimeJ": 29004.0,
+      "wKg": null
+    }
+  ],
+  "recentRecords": {
+    "maxSessionLoad": 238.0,
+    "longestSessionMin": 384,
+    "maxEccentricStrain": 0.0,
+    "maxHandgripKg": 51.1,
+    "latestActivityDate": "2026-11-25"
+  }
+}

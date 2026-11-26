@@ -1,0 +1,823 @@
+<!DOCTYPE html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://intervals.icu https://generativelanguage.googleapis.com https://script.google.com https://script.googleusercontent.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-src 'none'; worker-src 'self';"
+    />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#060d18" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta
+      name="apple-mobile-web-app-status-bar-style"
+      content="black-translucent"
+    />
+    <meta name="apple-mobile-web-app-title" content="WebPlanner" />
+    <meta
+      name="description"
+      content="WebPlanner — Orchestrateur déterministe multi-horizons (SV1/SV2, kBox, WBLT, Reset T6-T7, WebBreath, WebRecovery, WebMental) et synchronisation Intervals.icu offline-first."
+    />
+    <title>WebPlanner — Orchestrateur Multi-Horizons</title>
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <link rel="stylesheet" href="./styles.css" />
+    <script src="./errorGuard.js" defer></script>
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-brand">
+        <img
+          src="./icon.svg"
+          alt=""
+          class="brand-icon"
+          width="34"
+          height="34"
+        />
+        <div class="brand-text">
+          <span class="brand-name">WebPlanner</span>
+          <span class="brand-sub">Multi-Horizons &amp; Bio-Télémétrie</span>
+        </div>
+      </div>
+
+      <div class="topbar-status" aria-label="État système et synchronisation">
+        <span id="network-badge" class="status-pill is-online" role="status">
+          En ligne
+        </span>
+        <button
+          type="button"
+          id="outbox-flush-btn"
+          class="status-pill status-pill-btn outbox-pill"
+          title="Synchroniser la file d'attente hors-ligne"
+          aria-live="polite"
+        >
+          Outbox : <strong id="outbox-count">0</strong>
+        </button>
+        <span id="readiness-status-pill" class="status-pill is-muted">
+          Readiness : —
+        </span>
+        <span id="intervals-status-pill" class="status-pill is-muted">
+          Intervals : —
+        </span>
+        <button
+          type="button"
+          id="pwa-install-btn"
+          class="btn-install-pwa"
+          hidden
+        >
+          Installer
+        </button>
+      </div>
+    </header>
+
+    <div
+      id="global-error-banner"
+      class="error-banner"
+      role="alert"
+      hidden
+    ></div>
+
+    <div
+      id="toast-status"
+      class="toast-banner"
+      role="status"
+      aria-live="polite"
+      hidden
+    ></div>
+
+    <main class="app-shell">
+      <div
+        id="main-tablist"
+        class="tabs-bar"
+        role="tablist"
+        focusgroup="tablist nomemory"
+        aria-label="Navigation WebPlanner"
+      >
+        <button
+          type="button"
+          role="tab"
+          id="tab-today"
+          data-tab="today"
+          aria-selected="true"
+          focusgroupstart
+          class="nav-tab"
+        >
+          Aujourd'hui (J0)
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="tab-week"
+          data-tab="week"
+          aria-selected="false"
+          tabindex="-1"
+          class="nav-tab"
+        >
+          Atelier Semaine
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="tab-goals"
+          data-tab="goals"
+          aria-selected="false"
+          tabindex="-1"
+          class="nav-tab"
+        >
+          Cap &amp; Objectifs
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="tab-settings"
+          data-tab="settings"
+          aria-selected="false"
+          tabindex="-1"
+          class="nav-tab"
+        >
+          Coffre &amp; Réglages
+        </button>
+      </div>
+
+      <!-- =================================================================
+           ONGLET 1 : AUJOURD'HUI & READINESS (J0)
+           ================================================================= -->
+      <section
+        id="panel-today"
+        role="tabpanel"
+        aria-labelledby="tab-today"
+        class="tab-panel"
+      >
+        <div class="panel-inner">
+          <div class="grid-two">
+            <article class="card">
+              <div class="card-header">
+                <div>
+                  <h1 class="card-title">Readiness Multidimensionnel (J0)</h1>
+                  <p id="readiness-subtitle" class="card-sub">
+                    Normalisation robuste MAD + priors physiologiques
+                  </p>
+                </div>
+                <div class="score-badge" id="readiness-score-badge">
+                  <span id="readiness-score-value">—</span>
+                  <small>/100</small>
+                </div>
+              </div>
+
+              <div class="subscores-grid">
+                <div class="subscore-tile">
+                  <span class="subscore-label">Autonome (30%)</span>
+                  <strong id="sub-auto" class="subscore-val">—</strong>
+                </div>
+                <div class="subscore-tile">
+                  <span class="subscore-label">SNC / Cortex (25%)</span>
+                  <strong id="sub-snc" class="subscore-val">—</strong>
+                </div>
+                <div class="subscore-tile">
+                  <span class="subscore-label">Musc / WBLT (25%)</span>
+                  <strong id="sub-musc" class="subscore-val">—</strong>
+                </div>
+                <div class="subscore-tile">
+                  <span class="subscore-label">Métabo / TSB (20%)</span>
+                  <strong id="sub-meta" class="subscore-val">—</strong>
+                </div>
+              </div>
+
+              <div class="meta-row">
+                <span id="readiness-confidence-text" class="muted-text">
+                  Couverture capteurs : —
+                </span>
+                <span id="readiness-decision-badge" class="pill-badge">
+                  INSUFFICIENT_DATA
+                </span>
+              </div>
+
+              <div id="veto-badges-row" class="badges-wrap"></div>
+
+              <div class="actions-row">
+                <button
+                  type="button"
+                  id="sync-intervals-btn"
+                  class="btn btn-primary"
+                >
+                  Synchroniser Intervals.icu (14j / Readiness)
+                </button>
+                <button
+                  type="button"
+                  id="toggle-manual-sim-btn"
+                  class="btn btn-ghost"
+                  aria-expanded="false"
+                  aria-controls="manual-sim-card"
+                >
+                  Simulation / Saisie Hors-Ligne
+                </button>
+              </div>
+            </article>
+
+            <article class="card" id="manual-sim-card" hidden>
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Saisie / Simulation Biométrique J0</h2>
+                  <p class="card-sub">
+                    Permet d'évaluer R_t et les vetos sans connexion API
+                  </p>
+                </div>
+              </div>
+              <form id="manual-readiness-form" class="form-grid">
+                <label class="field">
+                  <span>HRV rMSSD (ms)</span>
+                  <input type="number" step="0.5" min="5" max="250" name="hrv" placeholder="65" />
+                </label>
+                <label class="field">
+                  <span>FC Repos (bpm)</span>
+                  <input type="number" step="1" min="28" max="120" name="restingHR" placeholder="48" />
+                </label>
+                <label class="field">
+                  <span>Sommeil (heures)</span>
+                  <input type="number" step="0.25" min="1" max="14" name="sleepHours" placeholder="7.5" />
+                </label>
+                <label class="field">
+                  <span>Asymétrie WBLT (cm)</span>
+                  <input type="number" step="0.1" min="0" max="6" name="WBLTAsym" placeholder="0.3" />
+                </label>
+                <label class="field">
+                  <span>Raideur Cheville (min)</span>
+                  <input type="number" step="1" min="0" max="60" name="RaideurCheville" placeholder="3" />
+                </label>
+                <label class="field">
+                  <span>CogLoad J-1 (UA)</span>
+                  <input type="number" step="1" min="0" max="160" name="CogLoadUA" placeholder="20" />
+                </label>
+                <label class="field">
+                  <span>Strain kBox récent (AU)</span>
+                  <input type="number" step="5" min="0" max="400" name="kboxStrain" placeholder="0" />
+                </label>
+                <label class="field">
+                  <span>Heures depuis kBox</span>
+                  <input type="number" step="0.5" min="0" max="168" name="kboxHoursAgo" placeholder="72" />
+                </label>
+                <div class="actions-row full-span">
+                  <button type="submit" class="btn btn-secondary">
+                    Recalculer Readiness Local
+                  </button>
+                </div>
+              </form>
+            </article>
+          </div>
+
+          <section class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Programme &amp; Protocoles du Jour (J0)</h2>
+                <p id="today-date-label" class="card-sub">—</p>
+              </div>
+            </div>
+            <div id="today-sessions-list" class="cards-stack"></div>
+          </section>
+
+          <section class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Passerelles Écosystème (1-Clic)</h2>
+                <p class="card-sub">
+                  Ouverture directe vers les 9 PWA biométriques et de terrain
+                </p>
+              </div>
+            </div>
+            <div id="sister-apps-grid" class="sister-grid"></div>
+          </section>
+        </div>
+      </section>
+
+      <!-- =================================================================
+           ONGLET 2 : ATELIER SEMAINE (BROUILLON & PUSH 1-CLIC)
+           ================================================================= -->
+      <section
+        id="panel-week"
+        role="tabpanel"
+        aria-labelledby="tab-week"
+        class="tab-panel"
+        hidden
+      >
+        <div class="panel-inner">
+          <article class="card">
+            <div class="card-header">
+              <div>
+                <h1 class="card-title">Atelier Semaine &amp; Solveur Glouton</h1>
+                <p class="card-sub">
+                  Contraintes 48h clés, 36h kBox/SV2+, substitution cheville et verrous manuels
+                </p>
+              </div>
+            </div>
+
+            <div class="controls-bar">
+              <label class="field">
+                <span>Semaine ISO</span>
+                <input
+                  type="text"
+                  id="week-iso-input"
+                  pattern="^\d{4}-W(0[1-9]|[1-4]\d|5[0-3])$"
+                  placeholder="2026-W48"
+                />
+              </label>
+              <label class="field">
+                <span>Distribution</span>
+                <select id="model-type-select">
+                  <option value="POLARIZED">Polarisé (80/5/15)</option>
+                  <option value="PYRAMIDAL">Pyramidal (75/17/8)</option>
+                  <option value="THRESHOLD">Seuil (72/20/8)</option>
+                  <option value="HYBRID">Hybride (78/12/10)</option>
+                  <option value="HEALTH">Santé / Régénération (85/10/5)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Mode Zones</span>
+                <select id="distribution-mode-select">
+                  <option value="TIZ">TIZ (Temps en zones)</option>
+                  <option value="SESSION_GOAL">Seiler Session-Goal</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="actions-row">
+              <button type="button" id="generate-draft-btn" class="btn btn-primary">
+                Générer Brouillon Déterministe
+              </button>
+              <button type="button" id="recalibrate-today-btn" class="btn btn-secondary">
+                Recalibrer J0 selon Readiness
+              </button>
+              <button type="button" id="enrich-gemini-btn" class="btn btn-ghost">
+                Enrichir Briefing IA (Gemini)
+              </button>
+              <button type="button" id="open-publish-dialog-btn" class="btn btn-accent">
+                Aperçu &amp; Publication 1-Clic vers Intervals.icu
+              </button>
+            </div>
+
+            <div id="week-summary-strip" class="summary-strip"></div>
+            <div id="recalibrate-diff-box" class="info-banner" hidden></div>
+            <div id="coach-briefing-card" class="coach-box" hidden></div>
+          </article>
+
+          <details class="card" id="availability-details">
+            <summary class="card-summary">
+              Gabarit de Disponibilités Lun–Dim (Minutes, Sports, Matériel HT / kBox / Extérieur)
+            </summary>
+            <div
+              tabindex="0"
+              role="region"
+              aria-labelledby="avail-caption"
+              class="table-wrapper"
+            >
+              <table class="responsive-table" id="availability-table">
+                <caption id="avail-caption" class="visually-hidden">
+                  Disponibilités hebdomadaires du lundi au dimanche
+                </caption>
+                <thead>
+                  <tr>
+                    <th>Jour</th>
+                    <th>Minutes max</th>
+                    <th>Sports permis</th>
+                    <th>HT</th>
+                    <th>kBox</th>
+                    <th>Extérieur</th>
+                  </tr>
+                </thead>
+                <tbody id="availability-table-body"></tbody>
+              </table>
+            </div>
+            <div class="actions-row">
+              <button type="button" id="save-availability-btn" class="btn btn-secondary">
+                Enregistrer Gabarit Semaine
+              </button>
+            </div>
+          </details>
+
+          <section class="week-grid-section">
+            <div class="section-head">
+              <h2 class="section-title">Grille Interactive 7 Jours</h2>
+              <button type="button" id="add-slot-btn" class="btn btn-ghost btn-sm">
+                + Ajouter un créneau
+              </button>
+            </div>
+            <div id="weekly-grid" class="weekly-grid"></div>
+          </section>
+        </div>
+      </section>
+
+      <!-- =================================================================
+           ONGLET 3 : CAP & OBJECTIFS (COURT / MOYEN / LONG TERME)
+           ================================================================= -->
+      <section
+        id="panel-goals"
+        role="tabpanel"
+        aria-labelledby="tab-goals"
+        class="tab-panel"
+        hidden
+      >
+        <div class="panel-inner">
+          <div class="grid-two">
+            <article class="card">
+              <div class="card-header">
+                <div>
+                  <h1 class="card-title">Objectifs Multi-Horizons</h1>
+                  <p class="card-sub">
+                    Événements A/B/C, Cibles Physio (SV1/SV2/FTP/W/kg) et Volume/Santé
+                  </p>
+                </div>
+              </div>
+              <form id="goal-form" class="form-grid">
+                <label class="field full-span">
+                  <span>Titre de l'objectif</span>
+                  <input type="text" name="title" required placeholder="Ex. Cyclosportive Mont Ventoux" />
+                </label>
+                <label class="field">
+                  <span>Horizon</span>
+                  <select name="horizon">
+                    <option value="short">Court terme</option>
+                    <option value="medium" selected>Moyen terme</option>
+                    <option value="long">Long terme</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Catégorie</span>
+                  <select name="category">
+                    <option value="event">Événement A/B/C</option>
+                    <option value="physio">Cible Physio (SV1/SV2/FTP)</option>
+                    <option value="volume">Volume (h/sem)</option>
+                    <option value="health">Santé / Biomécanique</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Priorité</span>
+                  <select name="priority">
+                    <option value="A">A (Majeur / Affûtage 14j)</option>
+                    <option value="B" selected>B (Intermédiaire / Affûtage 6j)</option>
+                    <option value="C">C (Préparatoire)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Date cible</span>
+                  <input type="date" name="targetDate" />
+                </label>
+                <label class="field">
+                  <span>Métrique cible (CTL / W / h)</span>
+                  <input type="number" step="0.5" name="targetValue" placeholder="75" />
+                </label>
+                <label class="field">
+                  <span>Clé métrique physio</span>
+                  <select name="metricKey">
+                    <option value="ftpW">FTP (W)</option>
+                    <option value="sv1W">SV1 (W)</option>
+                    <option value="sv2W">SV2 (W)</option>
+                    <option value="weightKg">Poids (kg)</option>
+                  </select>
+                </label>
+                <div class="actions-row full-span">
+                  <button type="submit" class="btn btn-primary">
+                    Ajouter l'objectif
+                  </button>
+                </div>
+              </form>
+              <div id="goals-list" class="cards-stack"></div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Mésocycles &amp; Snapshot Long Terme</h2>
+                  <p class="card-sub">
+                    Blocs 3–8 semaines et historique DuckDB / Mode Van 90j
+                  </p>
+                </div>
+              </div>
+
+              <form id="mesocycle-form" class="form-grid">
+                <label class="field full-span">
+                  <span>Nom du mésocycle</span>
+                  <input type="text" name="name" required placeholder="Bloc Base Polarisé 4 sem" />
+                </label>
+                <label class="field">
+                  <span>Date début</span>
+                  <input type="date" name="startDate" />
+                </label>
+                <label class="field">
+                  <span>Durée (3–8 sem)</span>
+                  <input type="number" name="durationWeeks" min="3" max="8" value="4" />
+                </label>
+                <label class="field">
+                  <span>Modèle</span>
+                  <select name="distributionModel">
+                    <option value="polarized">Polarisé</option>
+                    <option value="pyramidal">Pyramidal</option>
+                    <option value="threshold">Seuil</option>
+                    <option value="block">Bloc</option>
+                    <option value="hybrid">Hybride</option>
+                  </select>
+                </label>
+                <div class="actions-row">
+                  <button type="submit" class="btn btn-secondary">
+                    Créer Mésocycle
+                  </button>
+                </div>
+              </form>
+              <div id="mesocycles-list" class="cards-stack"></div>
+
+              <hr class="divider" />
+
+              <div id="snapshot-summary" class="snapshot-box"></div>
+              <div class="actions-row">
+                <button type="button" id="pull-drive-snapshot-btn" class="btn btn-primary">
+                  Pull Snapshot Google Drive
+                </button>
+                <button type="button" id="push-drive-snapshot-btn" class="btn btn-ghost">
+                  Push État Drive
+                </button>
+                <button type="button" id="build-fallback-90d-btn" class="btn btn-secondary">
+                  Repli Autonome 90j (Mode Van)
+                </button>
+                <label class="btn btn-ghost file-btn">
+                  Importer Snapshot JSON
+                  <input type="file" id="import-snapshot-file" accept=".json,application/json" hidden />
+                </label>
+              </div>
+            </article>
+          </div>
+
+          <section class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Trajectoire CTL / ATL / rampRate &amp; Écarts Objectifs</h2>
+                <p id="trajectory-meta" class="card-sub">Inversion fermée EWMA (41/42)</p>
+              </div>
+            </div>
+            <div id="goal-gaps-list" class="badges-wrap"></div>
+            <div
+              tabindex="0"
+              role="region"
+              aria-labelledby="traj-caption"
+              class="table-wrapper"
+            >
+              <table class="responsive-table" id="trajectory-table">
+                <caption id="traj-caption" class="visually-hidden">
+                  Projection hebdomadaire CTL, ATL, rampRate et ACWR
+                </caption>
+                <thead>
+                  <tr>
+                    <th>Semaine</th>
+                    <th>Phase</th>
+                    <th>Modèle</th>
+                    <th>TSS Cible</th>
+                    <th>Durée</th>
+                    <th>RampRate</th>
+                    <th>CTL Fin</th>
+                    <th>ACWR</th>
+                  </tr>
+                </thead>
+                <tbody id="trajectory-table-body"></tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- =================================================================
+           ONGLET 4 : COFFRE & RÉGLAGES (VAULT)
+           ================================================================= -->
+      <section
+        id="panel-settings"
+        role="tabpanel"
+        aria-labelledby="tab-settings"
+        class="tab-panel"
+        hidden
+      >
+        <div class="panel-inner">
+          <form id="vault-form" class="grid-two">
+            <article class="card">
+              <div class="card-header">
+                <div>
+                  <h1 class="card-title">Clés API &amp; Synchronisation Drive</h1>
+                  <p class="card-sub">
+                    Partagées via GLOBAL_ATHLETE_VAULT_V1 (aucune fuite vers les autres clés)
+                  </p>
+                </div>
+              </div>
+              <div class="form-grid">
+                <label class="field">
+                  <span>Intervals Athlete ID</span>
+                  <input type="text" name="INTERVALS_ATHLETE_ID" autocomplete="off" placeholder="0 ou i12345" />
+                </label>
+                <label class="field">
+                  <span>Intervals API Key</span>
+                  <input type="password" name="INTERVALS_API_KEY" autocomplete="off" />
+                </label>
+                <label class="field">
+                  <span>Gemini API Key (optionnel)</span>
+                  <input type="password" name="GEMINI_API_KEY" autocomplete="off" />
+                </label>
+                <label class="field">
+                  <span>Modèle Gemini</span>
+                  <input type="text" name="LLM_MODEL" placeholder="gemini-3.5-flash" />
+                </label>
+                <label class="field full-span">
+                  <span>Google Drive Webhook URL (Apps Script)</span>
+                  <input type="url" name="DRIVE_WEBHOOK_URL" autocomplete="off" placeholder="https://script.google.com/macros/s/.../exec" />
+                </label>
+                <label class="field full-span">
+                  <span>Google Drive Webhook Secret</span>
+                  <input type="password" name="DRIVE_WEBHOOK_SECRET" autocomplete="off" />
+                </label>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Profil Physiologique &amp; Seuils WBLT</h2>
+                  <p class="card-sub">
+                    Calibration % FTP, seuils SV1/SV2, FC ECG et alertes cheville
+                  </p>
+                </div>
+              </div>
+              <div class="form-grid">
+                <label class="field">
+                  <span>Poids (kg)</span>
+                  <input type="number" step="0.1" min="30" max="200" name="weightKg" />
+                </label>
+                <label class="field">
+                  <span>FTP (W)</span>
+                  <input type="number" step="1" min="50" max="700" name="ftpW" />
+                </label>
+                <label class="field">
+                  <span>Puissance SV1 (W)</span>
+                  <input type="number" step="1" min="40" max="650" name="sv1W" />
+                </label>
+                <label class="field">
+                  <span>Puissance SV2 (W)</span>
+                  <input type="number" step="1" min="40" max="680" name="sv2W" />
+                </label>
+                <label class="field">
+                  <span>FC Repos (bpm)</span>
+                  <input type="number" step="1" min="30" max="110" name="hrRestBpm" />
+                </label>
+                <label class="field">
+                  <span>FC Max (bpm)</span>
+                  <input type="number" step="1" min="120" max="230" name="hrMaxBpm" />
+                </label>
+                <label class="field">
+                  <span>FC SV1 (bpm)</span>
+                  <input type="number" step="1" min="60" max="220" name="hrSv1Bpm" />
+                </label>
+                <label class="field">
+                  <span>FC SV2 (bpm)</span>
+                  <input type="number" step="1" min="70" max="225" name="hrSv2Bpm" />
+                </label>
+                <label class="field">
+                  <span>Seuil Alerte WBLTAsym (cm)</span>
+                  <input type="number" step="0.1" min="0.2" max="10" name="wbltAsymAlertCm" />
+                </label>
+                <label class="field">
+                  <span>Seuil Alerte RaideurCheville</span>
+                  <input type="number" step="0.5" min="1" max="10" name="ankleStiffnessAlertScore" />
+                </label>
+              </div>
+            </article>
+
+            <article class="card full-span">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">URLs des 9 PWA Sœurs &amp; Sauvegarde Complète</h2>
+                  <p id="sw-status-text" class="card-sub">Service Worker : vérification...</p>
+                </div>
+              </div>
+              <div id="sister-urls-inputs" class="form-grid"></div>
+              <div class="actions-row">
+                <button type="submit" class="btn btn-primary">
+                  Enregistrer Coffre &amp; Profil
+                </button>
+                <button type="button" id="reset-vault-btn" class="btn btn-ghost">
+                  Réinitialiser Seuils WebPlanner
+                </button>
+                <button type="button" id="export-backup-btn" class="btn btn-secondary">
+                  Exporter Sauvegarde Complète (.json)
+                </button>
+                <label class="btn btn-ghost file-btn">
+                  Importer Sauvegarde Complète
+                  <input type="file" id="import-backup-file" accept=".json,application/json" hidden />
+                </label>
+              </div>
+            </article>
+          </form>
+        </div>
+      </section>
+    </main>
+
+    <!-- =================================================================
+         MODALE 1 : APERÇU & PUBLICATION 1-CLIC VERS INTERVALS.ICU
+         ================================================================= -->
+    <dialog
+      id="publish-dialog"
+      class="modal-dialog"
+      closedby="any"
+      aria-labelledby="publish-dialog-title"
+    >
+      <div class="dialog-body">
+        <div class="dialog-header">
+          <h1 id="publish-dialog-title" class="dialog-title">
+            Aperçu &amp; Publication 1-Clic vers Intervals.icu
+          </h1>
+          <form method="dialog">
+            <button type="submit" value="cancel" class="btn btn-ghost btn-sm" aria-label="Fermer">
+              ✕
+            </button>
+          </form>
+        </div>
+        <div id="publish-diff-content" class="cards-stack"></div>
+        <div class="actions-row dialog-actions">
+          <form method="dialog">
+            <button type="submit" value="cancel" class="btn btn-ghost" autofocus>
+              Annuler
+            </button>
+          </form>
+          <button type="button" id="confirm-publish-btn" class="btn btn-primary">
+            Publier vers Intervals.icu
+          </button>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- =================================================================
+         MODALE 2 : ÉDITION D'UN CRÉNEAU DE LA SEMAINE
+         ================================================================= -->
+    <dialog
+      id="slot-edit-dialog"
+      class="modal-dialog"
+      closedby="any"
+      aria-labelledby="slot-dialog-title"
+    >
+      <div class="dialog-body">
+        <div class="dialog-header">
+          <h1 id="slot-dialog-title" class="dialog-title">
+            Éditer le Créneau Hebdomadaire
+          </h1>
+          <form method="dialog">
+            <button type="submit" value="cancel" class="btn btn-ghost btn-sm" aria-label="Fermer">
+              ✕
+            </button>
+          </form>
+        </div>
+        <form id="slot-edit-form" class="form-grid">
+          <input type="hidden" name="sessionIndex" />
+          <label class="field full-span">
+            <span>Archétype (10 modèles)</span>
+            <select name="archetypeId" id="slot-archetype-select" autofocus></select>
+          </label>
+          <label class="field">
+            <span>Jour</span>
+            <select name="date" id="slot-date-select"></select>
+          </label>
+          <label class="field">
+            <span>Sport</span>
+            <select name="type">
+              <option value="Ride">Ride</option>
+              <option value="VirtualRide">VirtualRide</option>
+              <option value="Run">Run</option>
+              <option value="WeightTraining">WeightTraining (kBox)</option>
+              <option value="Workout">Workout</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Durée (min)</span>
+            <input type="number" name="durationMin" min="5" max="360" />
+          </label>
+          <label class="field">
+            <span>TSS estimé</span>
+            <input type="number" name="icu_training_load" min="0" max="500" />
+          </label>
+          <label class="field checkbox-field full-span">
+            <input type="checkbox" name="forceWorkoutCategory" />
+            <span>Forcer catégorie WORKOUT (au lieu de NOTE [PROTOCOLE])</span>
+          </label>
+          <label class="field checkbox-field full-span">
+            <input type="checkbox" name="locked" />
+            <span>Verrouiller ce créneau contre la recalibration</span>
+          </label>
+          <div class="actions-row full-span dialog-actions">
+            <button type="button" id="delete-slot-btn" class="btn btn-danger">
+              Supprimer
+            </button>
+            <button type="submit" class="btn btn-primary">
+              Appliquer
+            </button>
+          </div>
+        </form>
+      </div>
+    </dialog>
+  </body>
+</html>

@@ -1,0 +1,1300 @@
+/**
+ * Couche de persistance locale asynchrone pour WebPlanner (`webplanner_db_v1`).
+ * Utilise IndexedDB avec repli transparent vers `localStorage` puis `Map` mémoire
+ * (compatible navigateur offline et `node --test`), avec défense stricte contre
+ * la pollution de prototype sur toutes les entrées/sorties JSON.
+ */
+
+export const DB_NAME = "webplanner_db_v1";
+export const DB_VERSION = 1;
+export const FALLBACK_STORAGE_KEY = "WEBPLANNER_DB_FALLBACK_V1";
+export const BACKUP_SCHEMA = "webplanner_backup_v1";
+export const MAX_IMPORT_JSON_BYTES = 2 * 1024 * 1024;
+
+export const STORE_CONFIGS = Object.freeze({
+  goals: { keyPath: "id" },
+  mesocycles: { keyPath: "id" },
+  availability_templates: { keyPath: "id" },
+  weekly_drafts: { keyPath: "weekKey" },
+  snapshots: { keyPath: "snapshotKey" },
+});
+
+export const STORE_NAMES = Object.freeze(Object.keys(STORE_CONFIGS));
+
+export const GOAL_HORIZONS = new Set(["short", "medium", "long"]);
+export const GOAL_CATEGORIES = new Set(["event", "physio", "volume", "health"]);
+export const GOAL_PRIORITIES = new Set(["A", "B", "C"]);
+export const GOAL_STATUSES = new Set(["active", "completed", "archived"]);
+
+export const MESOCYCLE_MODELS = new Set([
+  "polarized",
+  "pyramidal",
+  "threshold",
+  "block",
+  "hybrid",
+]);
+export const MESOCYCLE_STATUSES = new Set([
+  "planned",
+  "active",
+  "completed",
+  "archived",
+]);
+
+export const DRAFT_STATUSES = new Set(["draft", "synced", "modified"]);
+export const DAY_KEYS = Object.freeze([
+  "mon",
+  "tue",
+  "wed",
+  "thu",
+  "fri",
+  "sat",
+  "sun",
+]);
+
+const DAY_KEY_ALIASES = Object.freeze({
+  mon: "mon",
+  lun: "mon",
+  lundi: "mon",
+  tue: "tue",
+  mar: "tue",
+  mardi: "tue",
+  wed: "wed",
+  mer: "wed",
+  mercredi: "wed",
+  thu: "thu",
+  jeu: "thu",
+  jeudi: "thu",
+  fri: "fri",
+  ven: "fri",
+  vendredi: "fri",
+  sat: "sat",
+  sam: "sat",
+  samedi: "sat",
+  sun: "sun",
+  dim: "sun",
+  dimanche: "sun",
+});
+
+const PRIORITY_RANK = Object.freeze({ A: 0, B: 1, C: 2 });
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const ISO_WEEK_RE = /^\d{4}-W(0[1-9]|[1-4]\d|5[0-3])$/;
+const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const MAX_SANITIZE_DEPTH = 64;
+
+/**
+ * Nettoie récursivement une valeur pour bloquer toute pollution de prototype.
+ * @template T
+ * @param {T} value
+ * @param {number} [depth=0]
+ * @returns {T}
+ */
+export function sanitizePlainValue(value, depth = 0) {
+  if (depth > MAX_SANITIZE_DEPTH) {
+    throw new Error("Profondeur JSON excessive dans les données WebPlanner.");
+  }
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (value instanceof Date) {
+    return /** @type {T} */ (
+      Number.isNaN(value.getTime()) ? null : value.toISOString()
+    );
+  }
+  if (Array.isArray(value)) {
+    return /** @type {T} */ (
+      value.map((item) => sanitizePlainValue(item, depth + 1))
+    );
+  }
+  const clean = {};
+  for (const key of Object.keys(value)) {
+    if (DANGEROUS_KEYS.has(key)) continue;
+    Object.defineProperty(clean, key, {
+      value: sanitizePlainValue(
+        /** @type {Record<string, unknown>} */ (value)[key],
+        depth + 1
+      ),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return /** @type {T} */ (clean);
+}
+
+/**
+ * Vérifie si `globalThis.indexedDB` est utilisable.
+ * @returns {IDBFactory | null}
+ */
+function getIndexedDb() {
+  try {
+    const idb = globalThis?.indexedDB;
+    if (idb && typeof idb.open === "function") {
+      return idb;
+    }
+  } catch {
+    // Contexte restreint
+  }
+  return null;
+}
+
+/**
+ * Retourne `globalThis.localStorage` s'il est disponible sans exception, sinon `null`.
+ * @returns {Storage | null}
+ */
+function getSafeLocalStorage() {
+  try {
+    if (
+      typeof window === "undefined" &&
+      typeof process !== "undefined" &&
+      Boolean(process.versions?.node)
+    ) {
+      const desc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+      const hasStorageFileFlag =
+        Array.isArray(process.execArgv) &&
+        process.execArgv.some((arg) => arg.startsWith("--localstorage-file"));
+      if (desc && typeof desc.get === "function" && !hasStorageFileFlag) {
+        return null;
+      }
+    }
+    const ls = globalThis?.localStorage;
+    if (
+      ls &&
+      typeof ls.getItem === "function" &&
+      typeof ls.setItem === "function"
+    ) {
+      return ls;
+    }
+  } catch {
+    // Contexte restreint
+  }
+  return null;
+}
+
+/**
+ * Génère un identifiant unique sûr.
+ * @returns {string}
+ */
+function defaultIdGenerator() {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return globalThis.crypto.randomUUID();
+  }
+  return `wp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * Valide un identifiant non vide et sans clé dangereuse.
+ * @param {unknown} rawId
+ * @param {string} label
+ * @returns {string}
+ */
+function assertSafeKey(rawId, label) {
+  if (typeof rawId !== "string" || rawId.trim().length === 0) {
+    throw new Error(`${label} doit être une chaîne non vide.`);
+  }
+  const trimmed = rawId.trim();
+  if (DANGEROUS_KEYS.has(trimmed)) {
+    throw new Error(`${label} invalide.`);
+  }
+  return trimmed;
+}
+
+/**
+ * Valide une date ISO `YYYY-MM-DD` optionnelle.
+ * @param {unknown} value
+ * @returns {string | null}
+ */
+function normalizeOptionalIsoDate(value) {
+  if (value === null || value === undefined || value === "") {
+    return null;
+  }
+  if (typeof value !== "string") {
+    throw new Error("La date cible doit être au format ISO YYYY-MM-DD.");
+  }
+  const trimmed = value.trim();
+  if (!ISO_DATE_RE.test(trimmed) || Number.isNaN(Date.parse(`${trimmed}T00:00:00Z`))) {
+    throw new Error(`Date ISO invalide : "${trimmed}" (attendu YYYY-MM-DD).`);
+  }
+  return trimmed;
+}
+
+/**
+ * Valide une clé de semaine ISO `YYYY-Www`.
+ * @param {unknown} weekKey
+ * @returns {string}
+ */
+export function assertIsoWeekKey(weekKey) {
+  const key = assertSafeKey(weekKey, "La clé semaine ISO");
+  if (!ISO_WEEK_RE.test(key)) {
+    throw new Error(
+      `Clé de semaine ISO invalide : "${key}" (attendu YYYY-Www, ex. 2026-W48).`
+    );
+  }
+  return key;
+}
+
+/**
+ * Normalise un tableau de chaînes uniques nettoyées.
+ * @param {unknown} value
+ * @returns {string[]}
+ */
+function normalizeStringArray(value) {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+/**
+ * Normalise un objet objectif (`goals`).
+ * @param {Record<string, unknown>} rawGoal
+ * @param {string} nowIso
+ * @param {() => string} idGenerator
+ * @param {Record<string, unknown> | null} [existing=null]
+ */
+function normalizeGoalRecord(rawGoal, nowIso, idGenerator, existing = null) {
+  const clean = sanitizePlainValue(rawGoal);
+  if (!clean || typeof clean !== "object" || Array.isArray(clean)) {
+    throw new Error("L'objectif doit être un objet.");
+  }
+
+  const title =
+    typeof clean.title === "string" ? clean.title.trim() : "";
+  if (!title) {
+    throw new Error("L'objectif doit contenir un titre (`title`) non vide.");
+  }
+
+  const horizon =
+    clean.horizon === undefined
+      ? existing?.horizon ?? "medium"
+      : String(clean.horizon).trim();
+  if (!GOAL_HORIZONS.has(horizon)) {
+    throw new Error(`Horizon d'objectif invalide : "${horizon}".`);
+  }
+
+  const category =
+    clean.category === undefined
+      ? existing?.category ?? "event"
+      : String(clean.category).trim();
+  if (!GOAL_CATEGORIES.has(category)) {
+    throw new Error(`Catégorie d'objectif invalide : "${category}".`);
+  }
+
+  const priority =
+    clean.priority === undefined
+      ? existing?.priority ?? "B"
+      : String(clean.priority).trim().toUpperCase();
+  if (!GOAL_PRIORITIES.has(priority)) {
+    throw new Error(`Priorité d'objectif invalide : "${priority}" (A, B ou C).`);
+  }
+
+  const status =
+    clean.status === undefined
+      ? existing?.status ?? "active"
+      : String(clean.status).trim();
+  if (!GOAL_STATUSES.has(status)) {
+    throw new Error(`Statut d'objectif invalide : "${status}".`);
+  }
+
+  const id =
+    clean.id !== undefined && clean.id !== ""
+      ? assertSafeKey(clean.id, "L'identifiant d'objectif")
+      : existing?.id ?? idGenerator();
+
+  const targetDate =
+    clean.targetDate === undefined
+      ? existing?.targetDate ?? null
+      : normalizeOptionalIsoDate(clean.targetDate);
+
+  const metrics =
+    clean.metrics && typeof clean.metrics === "object" && !Array.isArray(clean.metrics)
+      ? clean.metrics
+      : existing?.metrics ?? {};
+
+  return {
+    id,
+    title,
+    horizon,
+    category,
+    priority,
+    status,
+    targetDate,
+    sport: typeof clean.sport === "string" ? clean.sport.trim() : existing?.sport ?? "",
+    notes: typeof clean.notes === "string" ? clean.notes.trim() : existing?.notes ?? "",
+    metrics,
+    createdAt:
+      typeof existing?.createdAt === "string"
+        ? existing.createdAt
+        : typeof clean.createdAt === "string" && clean.createdAt.trim()
+          ? clean.createdAt.trim()
+          : nowIso,
+    updatedAt: nowIso,
+  };
+}
+
+/**
+ * Normalise un bloc mésocycle (`mesocycles`, 3 à 8 semaines).
+ * @param {Record<string, unknown>} rawMeso
+ * @param {string} nowIso
+ * @param {() => string} idGenerator
+ * @param {Record<string, unknown> | null} [existing=null]
+ */
+function normalizeMesocycleRecord(rawMeso, nowIso, idGenerator, existing = null) {
+  const clean = sanitizePlainValue(rawMeso);
+  if (!clean || typeof clean !== "object" || Array.isArray(clean)) {
+    throw new Error("Le mésocycle doit être un objet.");
+  }
+
+  const name = typeof clean.name === "string" ? clean.name.trim() : "";
+  if (!name) {
+    throw new Error("Le mésocycle doit contenir un nom (`name`) non vide.");
+  }
+
+  const rawWeeks =
+    clean.durationWeeks === undefined
+      ? existing?.durationWeeks ?? 4
+      : Number(clean.durationWeeks);
+  if (!Number.isInteger(rawWeeks) || rawWeeks < 3 || rawWeeks > 8) {
+    throw new Error(
+      "La durée d'un mésocycle (`durationWeeks`) doit être un entier entre 3 et 8 semaines."
+    );
+  }
+
+  const distributionModel =
+    clean.distributionModel === undefined
+      ? existing?.distributionModel ?? "polarized"
+      : String(clean.distributionModel).trim();
+  if (!MESOCYCLE_MODELS.has(distributionModel)) {
+    throw new Error(
+      `Modèle de distribution invalide : "${distributionModel}".`
+    );
+  }
+
+  const status =
+    clean.status === undefined
+      ? existing?.status ?? "planned"
+      : String(clean.status).trim();
+  if (!MESOCYCLE_STATUSES.has(status)) {
+    throw new Error(`Statut de mésocycle invalide : "${status}".`);
+  }
+
+  const id =
+    clean.id !== undefined && clean.id !== ""
+      ? assertSafeKey(clean.id, "L'identifiant de mésocycle")
+      : existing?.id ?? idGenerator();
+
+  const startDate =
+    clean.startDate === undefined
+      ? existing?.startDate ?? null
+      : normalizeOptionalIsoDate(clean.startDate);
+
+  const quotas =
+    clean.quotas && typeof clean.quotas === "object" && !Array.isArray(clean.quotas)
+      ? clean.quotas
+      : existing?.quotas ?? {};
+
+  const goalIds =
+    clean.goalIds !== undefined
+      ? normalizeStringArray(clean.goalIds)
+      : existing?.goalIds ?? [];
+
+  return {
+    id,
+    name,
+    startDate,
+    durationWeeks: rawWeeks,
+    distributionModel,
+    quotas,
+    goalIds,
+    status,
+    notes: typeof clean.notes === "string" ? clean.notes.trim() : existing?.notes ?? "",
+    createdAt:
+      typeof existing?.createdAt === "string"
+        ? existing.createdAt
+        : typeof clean.createdAt === "string" && clean.createdAt.trim()
+          ? clean.createdAt.trim()
+          : nowIso,
+    updatedAt: nowIso,
+  };
+}
+
+/**
+ * Normalise une journée de disponibilité.
+ * @param {unknown} rawDay
+ */
+function normalizeAvailabilityDay(rawDay) {
+  const day =
+    rawDay && typeof rawDay === "object" && !Array.isArray(rawDay)
+      ? /** @type {Record<string, unknown>} */ (rawDay)
+      : {};
+  const minutesNum = Number(day.availableMinutes ?? 0);
+  const availableMinutes =
+    Number.isFinite(minutesNum) && minutesNum >= 0
+      ? Math.min(720, Math.round(minutesNum))
+      : 0;
+  const allowedSports = normalizeStringArray(day.allowedSports);
+  const eqRaw =
+    day.equipment && typeof day.equipment === "object" && !Array.isArray(day.equipment)
+      ? /** @type {Record<string, unknown>} */ (day.equipment)
+      : {};
+
+  return {
+    availableMinutes,
+    allowedSports,
+    equipment: {
+      ht: Boolean(eqRaw.ht),
+      kbox: Boolean(eqRaw.kbox),
+      outdoor: eqRaw.outdoor === undefined ? true : Boolean(eqRaw.outdoor),
+    },
+  };
+}
+
+/**
+ * Normalise un gabarit hebdomadaire de disponibilité (`availability_templates`).
+ * @param {Record<string, unknown>} rawTemplate
+ * @param {string} nowIso
+ * @param {() => string} idGenerator
+ * @param {Record<string, unknown> | null} [existing=null]
+ */
+function normalizeAvailabilityTemplateRecord(
+  rawTemplate,
+  nowIso,
+  idGenerator,
+  existing = null
+) {
+  const clean = sanitizePlainValue(rawTemplate);
+  if (!clean || typeof clean !== "object" || Array.isArray(clean)) {
+    throw new Error("Le gabarit de disponibilité doit être un objet.");
+  }
+
+  const id =
+    clean.id !== undefined && clean.id !== ""
+      ? assertSafeKey(clean.id, "L'identifiant du gabarit")
+      : existing?.id ?? idGenerator();
+
+  const name =
+    typeof clean.name === "string" && clean.name.trim().length > 0
+      ? clean.name.trim()
+      : existing?.name ?? "Gabarit hebdomadaire";
+
+  const rawDays =
+    clean.days && typeof clean.days === "object" && !Array.isArray(clean.days)
+      ? /** @type {Record<string, unknown>} */ (clean.days)
+      : {};
+
+  /** @type {Record<string, unknown>} */
+  const normalizedInputDays = {};
+  for (const [k, v] of Object.entries(rawDays)) {
+    const mapped = DAY_KEY_ALIASES[k.trim().toLowerCase()];
+    if (mapped) {
+      normalizedInputDays[mapped] = v;
+    }
+  }
+
+  /** @type {Record<string, ReturnType<typeof normalizeAvailabilityDay>>} */
+  const days = {};
+  for (const dayKey of DAY_KEYS) {
+    const source =
+      normalizedInputDays[dayKey] ?? existing?.days?.[dayKey] ?? undefined;
+    days[dayKey] = normalizeAvailabilityDay(source);
+  }
+
+  return {
+    id,
+    name,
+    isDefault:
+      clean.isDefault !== undefined
+        ? Boolean(clean.isDefault)
+        : Boolean(existing?.isDefault),
+    days,
+    createdAt:
+      typeof existing?.createdAt === "string"
+        ? existing.createdAt
+        : typeof clean.createdAt === "string" && clean.createdAt.trim()
+          ? clean.createdAt.trim()
+          : nowIso,
+    updatedAt: nowIso,
+  };
+}
+
+/**
+ * Normalise un brouillon hebdomadaire (`weekly_drafts`).
+ * @param {Record<string, unknown>} rawDraft
+ * @param {string} nowIso
+ * @param {Record<string, unknown> | null} [existing=null]
+ */
+function normalizeWeeklyDraftRecord(rawDraft, nowIso, existing = null) {
+  const clean = sanitizePlainValue(rawDraft);
+  if (!clean || typeof clean !== "object" || Array.isArray(clean)) {
+    throw new Error("Le brouillon hebdomadaire doit être un objet.");
+  }
+
+  const weekKey = assertIsoWeekKey(clean.weekKey ?? existing?.weekKey);
+
+  const status =
+    clean.status === undefined
+      ? existing?.status ?? "draft"
+      : String(clean.status).trim();
+  if (!DRAFT_STATUSES.has(status)) {
+    throw new Error(
+      `Statut de brouillon invalide : "${status}" (draft, synced ou modified).`
+    );
+  }
+
+  const sessions = Array.isArray(clean.sessions)
+    ? clean.sessions
+    : Array.isArray(existing?.sessions)
+      ? existing.sessions
+      : [];
+
+  const pushHistory = Array.isArray(clean.pushHistory)
+    ? clean.pushHistory
+    : Array.isArray(existing?.pushHistory)
+      ? existing.pushHistory
+      : [];
+
+  return {
+    weekKey,
+    status,
+    mesocycleId:
+      typeof clean.mesocycleId === "string"
+        ? clean.mesocycleId.trim()
+        : existing?.mesocycleId ?? "",
+    sessions,
+    summary:
+      clean.summary && typeof clean.summary === "object" && !Array.isArray(clean.summary)
+        ? clean.summary
+        : existing?.summary ?? {},
+    pushHistory,
+    createdAt:
+      typeof existing?.createdAt === "string"
+        ? existing.createdAt
+        : typeof clean.createdAt === "string" && clean.createdAt.trim()
+          ? clean.createdAt.trim()
+          : nowIso,
+    updatedAt: nowIso,
+  };
+}
+
+/**
+ * Normalise un snapshot (`snapshots`).
+ * @param {Record<string, unknown>} rawSnapshot
+ * @param {string} nowIso
+ */
+function normalizeSnapshotRecord(rawSnapshot, nowIso) {
+  const clean = sanitizePlainValue(rawSnapshot);
+  if (!clean || typeof clean !== "object" || Array.isArray(clean)) {
+    throw new Error("Le snapshot doit être un objet.");
+  }
+
+  const snapshotKey = assertSafeKey(
+    clean.snapshotKey,
+    "La clé de snapshot (`snapshotKey`)"
+  );
+
+  if (!clean.data || typeof clean.data !== "object" || Array.isArray(clean.data)) {
+    throw new Error("Le champ `data` du snapshot doit être un objet JSON non nul.");
+  }
+
+  const source =
+    typeof clean.source === "string" && clean.source.trim()
+      ? clean.source.trim()
+      : "manual";
+
+  const updatedAt =
+    typeof clean.updatedAt === "string" && clean.updatedAt.trim()
+      ? clean.updatedAt.trim()
+      : nowIso;
+
+  return {
+    snapshotKey,
+    source,
+    updatedAt,
+    data: clean.data,
+  };
+}
+
+/**
+ * Trie les objectifs par échéance croissante (sans date en fin), puis priorité A/B/C.
+ * @param {Array<Record<string, any>>} goals
+ */
+function sortGoals(goals) {
+  return [...goals].sort((a, b) => {
+    const da = a.targetDate ? Date.parse(`${a.targetDate}T00:00:00Z`) : Infinity;
+    const db = b.targetDate ? Date.parse(`${b.targetDate}T00:00:00Z`) : Infinity;
+    if (da !== db) return da - db;
+    const pa = PRIORITY_RANK[a.priority] ?? 99;
+    const pb = PRIORITY_RANK[b.priority] ?? 99;
+    if (pa !== pb) return pa - pb;
+    const ca = Date.parse(a.createdAt ?? "") || 0;
+    const cb = Date.parse(b.createdAt ?? "") || 0;
+    if (ca !== cb) return ca - cb;
+    return String(a.id ?? "").localeCompare(String(b.id ?? ""));
+  });
+}
+
+/**
+ * Crée une instance de stockage WebPlanner (IndexedDB + repli `localStorage` + repli `Map`).
+ * @param {object} [config]
+ * @param {string} [config.dbName="webplanner_db_v1"]
+ * @param {number} [config.dbVersion=1]
+ * @param {string} [config.fallbackStorageKey="WEBPLANNER_DB_FALLBACK_V1"]
+ * @param {() => Date} [config.now]
+ * @param {() => string} [config.idGenerator]
+ */
+export function createPlannerStorage({
+  dbName = DB_NAME,
+  dbVersion = DB_VERSION,
+  fallbackStorageKey = FALLBACK_STORAGE_KEY,
+  now = () => new Date(),
+  idGenerator = defaultIdGenerator,
+} = {}) {
+  const effectiveDbName =
+    typeof dbName === "string" && dbName.trim() ? dbName.trim() : DB_NAME;
+  const effectiveDbVersion =
+    Number.isInteger(dbVersion) && dbVersion > 0 ? dbVersion : DB_VERSION;
+  const effectiveFallbackKey =
+    typeof fallbackStorageKey === "string" && fallbackStorageKey.trim()
+      ? fallbackStorageKey.trim()
+      : FALLBACK_STORAGE_KEY;
+
+  /** @type {Record<string, Map<string, Record<string, unknown>>>} */
+  const memoryStores = Object.fromEntries(
+    STORE_NAMES.map((name) => [name, new Map()])
+  );
+
+  function nowIso() {
+    const d = now();
+    return d instanceof Date && !Number.isNaN(d.getTime())
+      ? d.toISOString()
+      : new Date().toISOString();
+  }
+
+  /**
+   * Ouvre la base IndexedDB et crée les 5 ObjectStores si absents.
+   * @returns {Promise<IDBDatabase>}
+   */
+  function openDb() {
+    return new Promise((resolve, reject) => {
+      const idb = getIndexedDb();
+      if (!idb) {
+        reject(new Error("IndexedDB indisponible"));
+        return;
+      }
+
+      let request;
+      try {
+        request = idb.open(effectiveDbName, effectiveDbVersion);
+      } catch (err) {
+        reject(err);
+        return;
+      }
+
+      request.onupgradeneeded = (event) => {
+        const db = event.target.result;
+        for (const [storeName, cfg] of Object.entries(STORE_CONFIGS)) {
+          if (!db.objectStoreNames.contains(storeName)) {
+            db.createObjectStore(storeName, { keyPath: cfg.keyPath });
+          }
+        }
+      };
+
+      request.onsuccess = () => {
+        const db = request.result;
+        db.onversionchange = () => db.close();
+        resolve(db);
+      };
+
+      request.onerror = () =>
+        reject(request.error || new Error("Échec d'ouverture IndexedDB"));
+      request.onblocked = () =>
+        reject(new Error("Ouverture IndexedDB bloquée"));
+    });
+  }
+
+  /**
+   * Lit l'instantané JSON du repli `localStorage` ou `Map` mémoire.
+   * @returns {Record<string, Array<Record<string, unknown>>>}
+   */
+  function readFallbackDb() {
+    const ls = getSafeLocalStorage();
+    if (ls) {
+      try {
+        const raw = ls.getItem(effectiveFallbackKey);
+        if (raw) {
+          const parsed = sanitizePlainValue(JSON.parse(raw));
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            /** @type {Record<string, Array<Record<string, unknown>>>} */
+            const out = {};
+            for (const storeName of STORE_NAMES) {
+              out[storeName] = Array.isArray(parsed[storeName])
+                ? parsed[storeName]
+                : [];
+            }
+            return out;
+          }
+        }
+      } catch {
+        // Repli mémoire si localStorage corrompu
+      }
+    }
+
+    /** @type {Record<string, Array<Record<string, unknown>>>} */
+    const memOut = {};
+    for (const storeName of STORE_NAMES) {
+      memOut[storeName] = Array.from(memoryStores[storeName].values());
+    }
+    return memOut;
+  }
+
+  /**
+   * Persiste l'instantané JSON du repli `localStorage` ou `Map` mémoire.
+   * @param {Record<string, Array<Record<string, unknown>>>} snapshot
+   */
+  function writeFallbackDb(snapshot) {
+    const ls = getSafeLocalStorage();
+    if (ls) {
+      try {
+        ls.setItem(effectiveFallbackKey, JSON.stringify(snapshot));
+        return;
+      } catch {
+        // Quota dépassé : bascule sur Map mémoire
+      }
+    }
+    for (const storeName of STORE_NAMES) {
+      const keyPath = STORE_CONFIGS[storeName].keyPath;
+      const map = memoryStores[storeName];
+      map.clear();
+      for (const item of snapshot[storeName] ?? []) {
+        if (item && typeof item[keyPath] === "string") {
+          map.set(item[keyPath], item);
+        }
+      }
+    }
+  }
+
+  /**
+   * Exécute une opération sur IndexedDB avec repli automatique localStorage/Map.
+   * @template T
+   * @param {(db: IDBDatabase) => Promise<T>} idbOp
+   * @param {() => T} fallbackOp
+   * @returns {Promise<T>}
+   */
+  async function withDb(idbOp, fallbackOp) {
+    if (!getIndexedDb()) {
+      return fallbackOp();
+    }
+    let db;
+    try {
+      db = await openDb();
+      return await idbOp(db);
+    } catch {
+      return fallbackOp();
+    } finally {
+      if (db) {
+        try {
+          db.close();
+        } catch {
+          // Ignoré
+        }
+      }
+    }
+  }
+
+  /**
+   * Opérations génériques factorisées par store.
+   * @param {keyof typeof STORE_CONFIGS} storeName
+   */
+  function storeOps(storeName) {
+    const keyPath = STORE_CONFIGS[storeName].keyPath;
+
+    async function put(record) {
+      const cleanRecord = sanitizePlainValue(record);
+      return withDb(
+        (db) =>
+          new Promise((resolve, reject) => {
+            const tx = db.transaction(storeName, "readwrite");
+            tx.objectStore(storeName).put(cleanRecord);
+            tx.oncomplete = () => resolve(sanitizePlainValue(cleanRecord));
+            tx.onerror = () =>
+              reject(tx.error || new Error(`Erreur écriture ${storeName}`));
+          }),
+        () => {
+          const dbData = readFallbackDb();
+          const keyVal = cleanRecord[keyPath];
+          const filtered = dbData[storeName].filter(
+            (item) => item[keyPath] !== keyVal
+          );
+          filtered.push(cleanRecord);
+          dbData[storeName] = filtered;
+          writeFallbackDb(dbData);
+          return sanitizePlainValue(cleanRecord);
+        }
+      );
+    }
+
+    async function get(key) {
+      const safeKey = assertSafeKey(key, `La clé de ${storeName}`);
+      return withDb(
+        (db) =>
+          new Promise((resolve, reject) => {
+            const tx = db.transaction(storeName, "readonly");
+            const req = tx.objectStore(storeName).get(safeKey);
+            req.onsuccess = () =>
+              resolve(req.result ? sanitizePlainValue(req.result) : null);
+            req.onerror = () =>
+              reject(req.error || new Error(`Erreur lecture ${storeName}`));
+          }),
+        () => {
+          const found = readFallbackDb()[storeName].find(
+            (item) => item[keyPath] === safeKey
+          );
+          return found ? sanitizePlainValue(found) : null;
+        }
+      );
+    }
+
+    async function getAll() {
+      return withDb(
+        (db) =>
+          new Promise((resolve, reject) => {
+            const tx = db.transaction(storeName, "readonly");
+            const req = tx.objectStore(storeName).getAll();
+            req.onsuccess = () =>
+              resolve(
+                Array.isArray(req.result)
+                  ? req.result.map((item) => sanitizePlainValue(item))
+                  : []
+              );
+            req.onerror = () =>
+              reject(req.error || new Error(`Erreur listage ${storeName}`));
+          }),
+        () => readFallbackDb()[storeName].map((item) => sanitizePlainValue(item))
+      );
+    }
+
+    async function remove(key) {
+      if (typeof key !== "string" || key.trim().length === 0) {
+        return false;
+      }
+      const safeKey = key.trim();
+      if (DANGEROUS_KEYS.has(safeKey)) return false;
+
+      return withDb(
+        (db) =>
+          new Promise((resolve, reject) => {
+            const tx = db.transaction(storeName, "readwrite");
+            const store = tx.objectStore(storeName);
+            const getReq = store.get(safeKey);
+            let existed = false;
+            getReq.onsuccess = () => {
+              existed = Boolean(getReq.result);
+              store.delete(safeKey);
+            };
+            tx.oncomplete = () => resolve(existed);
+            tx.onerror = () =>
+              reject(tx.error || new Error(`Erreur suppression ${storeName}`));
+          }),
+        () => {
+          const dbData = readFallbackDb();
+          const before = dbData[storeName].length;
+          dbData[storeName] = dbData[storeName].filter(
+            (item) => item[keyPath] !== safeKey
+          );
+          writeFallbackDb(dbData);
+          return dbData[storeName].length !== before;
+        }
+      );
+    }
+
+    async function clear() {
+      await withDb(
+        (db) =>
+          new Promise((resolve, reject) => {
+            const tx = db.transaction(storeName, "readwrite");
+            tx.objectStore(storeName).clear();
+            tx.oncomplete = () => resolve();
+            tx.onerror = () =>
+              reject(tx.error || new Error(`Erreur vidage ${storeName}`));
+          }),
+        () => {
+          const dbData = readFallbackDb();
+          dbData[storeName] = [];
+          writeFallbackDb(dbData);
+        }
+      );
+    }
+
+    return { put, get, getAll, remove, clear };
+  }
+
+  const goalsStore = storeOps("goals");
+  const mesocyclesStore = storeOps("mesocycles");
+  const availabilityStore = storeOps("availability_templates");
+  const draftsStore = storeOps("weekly_drafts");
+  const snapshotsStore = storeOps("snapshots");
+
+  // --- GOALS ---
+  async function saveGoal(goalInput) {
+    const existing =
+      goalInput && typeof goalInput.id === "string" && goalInput.id.trim()
+        ? await goalsStore.get(goalInput.id.trim())
+        : null;
+    const record = normalizeGoalRecord(goalInput, nowIso(), idGenerator, existing);
+    return goalsStore.put(record);
+  }
+
+  async function getGoal(id) {
+    return goalsStore.get(id);
+  }
+
+  async function listGoals({ horizon, category, status } = {}) {
+    const all = await goalsStore.getAll();
+    const filtered = all.filter((g) => {
+      if (horizon && g.horizon !== horizon) return false;
+      if (category && g.category !== category) return false;
+      if (status && g.status !== status) return false;
+      return true;
+    });
+    return sortGoals(filtered);
+  }
+
+  async function deleteGoal(id) {
+    return goalsStore.remove(id);
+  }
+
+  // --- MESOCYCLES ---
+  async function saveMesocycle(mesocycleInput) {
+    const existing =
+      mesocycleInput &&
+      typeof mesocycleInput.id === "string" &&
+      mesocycleInput.id.trim()
+        ? await mesocyclesStore.get(mesocycleInput.id.trim())
+        : null;
+    const record = normalizeMesocycleRecord(
+      mesocycleInput,
+      nowIso(),
+      idGenerator,
+      existing
+    );
+    return mesocyclesStore.put(record);
+  }
+
+  async function getMesocycle(id) {
+    return mesocyclesStore.get(id);
+  }
+
+  async function listMesocycles({ status } = {}) {
+    const all = await mesocyclesStore.getAll();
+    const filtered = status ? all.filter((m) => m.status === status) : all;
+    return [...filtered].sort((a, b) => {
+      const da = a.startDate ? Date.parse(`${a.startDate}T00:00:00Z`) : Infinity;
+      const db = b.startDate ? Date.parse(`${b.startDate}T00:00:00Z`) : Infinity;
+      if (da !== db) return da - db;
+      return String(a.id ?? "").localeCompare(String(b.id ?? ""));
+    });
+  }
+
+  async function deleteMesocycle(id) {
+    return mesocyclesStore.remove(id);
+  }
+
+  // --- AVAILABILITY TEMPLATES ---
+  async function saveAvailabilityTemplate(templateInput) {
+    const existing =
+      templateInput &&
+      typeof templateInput.id === "string" &&
+      templateInput.id.trim()
+        ? await availabilityStore.get(templateInput.id.trim())
+        : null;
+    const record = normalizeAvailabilityTemplateRecord(
+      templateInput,
+      nowIso(),
+      idGenerator,
+      existing
+    );
+    return availabilityStore.put(record);
+  }
+
+  async function getAvailabilityTemplate(id) {
+    return availabilityStore.get(id);
+  }
+
+  async function listAvailabilityTemplates() {
+    const all = await availabilityStore.getAll();
+    return [...all].sort((a, b) => {
+      if (Boolean(a.isDefault) !== Boolean(b.isDefault)) {
+        return a.isDefault ? -1 : 1;
+      }
+      return String(a.name ?? "").localeCompare(String(b.name ?? ""));
+    });
+  }
+
+  async function deleteAvailabilityTemplate(id) {
+    return availabilityStore.remove(id);
+  }
+
+  // --- WEEKLY DRAFTS ---
+  async function saveWeeklyDraft(draftInput) {
+    const rawKey = draftInput?.weekKey;
+    const weekKey = assertIsoWeekKey(rawKey);
+    const existing = await draftsStore.get(weekKey);
+    const record = normalizeWeeklyDraftRecord(
+      { ...draftInput, weekKey },
+      nowIso(),
+      existing
+    );
+    return draftsStore.put(record);
+  }
+
+  async function getWeeklyDraft(weekKey) {
+    return draftsStore.get(assertIsoWeekKey(weekKey));
+  }
+
+  async function listWeeklyDrafts({ status } = {}) {
+    const all = await draftsStore.getAll();
+    const filtered = status ? all.filter((d) => d.status === status) : all;
+    return [...filtered].sort((a, b) =>
+      String(a.weekKey ?? "").localeCompare(String(b.weekKey ?? ""))
+    );
+  }
+
+  async function deleteWeeklyDraft(weekKey) {
+    return draftsStore.remove(assertIsoWeekKey(weekKey));
+  }
+
+  /**
+   * Enregistre un événement de push (Intervals.icu ou Drive) dans l'historique d'un brouillon.
+   * @param {string} weekKey
+   * @param {{ target?: string, ok?: boolean, note?: string, externalIds?: string[] }} pushEvent
+   */
+  async function recordWeeklyDraftPush(weekKey, pushEvent = {}) {
+    const validWeekKey = assertIsoWeekKey(weekKey);
+    const existing = await draftsStore.get(validWeekKey);
+    if (!existing) {
+      throw new Error(`Brouillon hebdomadaire introuvable : "${validWeekKey}".`);
+    }
+
+    const cleanEvent = sanitizePlainValue(pushEvent);
+    const ok = cleanEvent.ok !== false;
+    const entry = {
+      pushedAt: nowIso(),
+      target:
+        typeof cleanEvent.target === "string" && cleanEvent.target.trim()
+          ? cleanEvent.target.trim()
+          : "intervals",
+      status: ok ? "ok" : "error",
+      externalIds: normalizeStringArray(cleanEvent.externalIds),
+      note: typeof cleanEvent.note === "string" ? cleanEvent.note.trim() : "",
+    };
+
+    const nextHistory = [...(existing.pushHistory ?? []), entry];
+    return saveWeeklyDraft({
+      ...existing,
+      status: ok ? "synced" : existing.status,
+      pushHistory: nextHistory,
+    });
+  }
+
+  // --- SNAPSHOTS ---
+  async function saveSnapshot(snapshotInput) {
+    const record = normalizeSnapshotRecord(snapshotInput, nowIso());
+    return snapshotsStore.put(record);
+  }
+
+  async function getSnapshot(snapshotKey) {
+    return snapshotsStore.get(snapshotKey);
+  }
+
+  async function listSnapshots() {
+    const all = await snapshotsStore.getAll();
+    return [...all].sort((a, b) =>
+      String(a.snapshotKey ?? "").localeCompare(String(b.snapshotKey ?? ""))
+    );
+  }
+
+  async function deleteSnapshot(snapshotKey) {
+    return snapshotsStore.remove(snapshotKey);
+  }
+
+  // --- FULL BACKUP EXPORT / IMPORT ---
+  async function clearAllPlannerData() {
+    await goalsStore.clear();
+    await mesocyclesStore.clear();
+    await availabilityStore.clear();
+    await draftsStore.clear();
+    await snapshotsStore.clear();
+  }
+
+  async function exportAllPlannerData({ pretty = true } = {}) {
+    const [goals, mesocycles, availability_templates, weekly_drafts, snapshots] =
+      await Promise.all([
+        listGoals(),
+        listMesocycles(),
+        listAvailabilityTemplates(),
+        listWeeklyDrafts(),
+        listSnapshots(),
+      ]);
+
+    const payload = {
+      schema: BACKUP_SCHEMA,
+      version: DB_VERSION,
+      exportedAt: nowIso(),
+      stores: {
+        goals,
+        mesocycles,
+        availability_templates,
+        weekly_drafts,
+        snapshots,
+      },
+    };
+
+    return JSON.stringify(payload, null, pretty ? 2 : 0);
+  }
+
+  async function importAllPlannerData(input, { mode = "merge" } = {}) {
+    if (mode !== "merge" && mode !== "replace") {
+      throw new Error(`Mode d'import invalide : "${mode}" (attendu merge ou replace).`);
+    }
+
+    let rawObj = input;
+    if (typeof input === "string") {
+      if (input.trim().length === 0) {
+        throw new Error("Le JSON de sauvegarde WebPlanner est vide.");
+      }
+      if (new TextEncoder().encode(input).byteLength > MAX_IMPORT_JSON_BYTES) {
+        throw new Error(
+          `Le JSON de sauvegarde dépasse la limite autorisée (${MAX_IMPORT_JSON_BYTES} octets).`
+        );
+      }
+      try {
+        rawObj = JSON.parse(input);
+      } catch (err) {
+        throw new Error(`JSON de sauvegarde invalide : ${err.message}`);
+      }
+    }
+
+    const clean = sanitizePlainValue(rawObj);
+    if (!clean || typeof clean !== "object" || Array.isArray(clean)) {
+      throw new Error("La sauvegarde WebPlanner doit être un objet JSON.");
+    }
+    if (clean.schema !== undefined && clean.schema !== BACKUP_SCHEMA) {
+      throw new Error(`Schéma de sauvegarde non reconnu : "${clean.schema}".`);
+    }
+
+    const stores =
+      clean.stores && typeof clean.stores === "object" && !Array.isArray(clean.stores)
+        ? clean.stores
+        : clean;
+
+    if (mode === "replace") {
+      await clearAllPlannerData();
+    }
+
+    const counts = {
+      goals: 0,
+      mesocycles: 0,
+      availability_templates: 0,
+      weekly_drafts: 0,
+      snapshots: 0,
+    };
+
+    if (Array.isArray(stores.goals)) {
+      for (const item of stores.goals) {
+        await saveGoal(item);
+        counts.goals += 1;
+      }
+    }
+    if (Array.isArray(stores.mesocycles)) {
+      for (const item of stores.mesocycles) {
+        await saveMesocycle(item);
+        counts.mesocycles += 1;
+      }
+    }
+    if (Array.isArray(stores.availability_templates)) {
+      for (const item of stores.availability_templates) {
+        await saveAvailabilityTemplate(item);
+        counts.availability_templates += 1;
+      }
+    }
+    if (Array.isArray(stores.weekly_drafts)) {
+      for (const item of stores.weekly_drafts) {
+        await saveWeeklyDraft(item);
+        counts.weekly_drafts += 1;
+      }
+    }
+    if (Array.isArray(stores.snapshots)) {
+      for (const item of stores.snapshots) {
+        await saveSnapshot(item);
+        counts.snapshots += 1;
+      }
+    }
+
+    return counts;
+  }
+
+  return {
+    DB_NAME: effectiveDbName,
+    DB_VERSION: effectiveDbVersion,
+    FALLBACK_STORAGE_KEY: effectiveFallbackKey,
+    STORE_NAMES,
+    saveGoal,
+    getGoal,
+    listGoals,
+    deleteGoal,
+    saveMesocycle,
+    getMesocycle,
+    listMesocycles,
+    deleteMesocycle,
+    saveAvailabilityTemplate,
+    getAvailabilityTemplate,
+    listAvailabilityTemplates,
+    deleteAvailabilityTemplate,
+    saveWeeklyDraft,
+    getWeeklyDraft,
+    listWeeklyDrafts,
+    deleteWeeklyDraft,
+    recordWeeklyDraftPush,
+    saveSnapshot,
+    getSnapshot,
+    listSnapshots,
+    deleteSnapshot,
+    exportAllPlannerData,
+    importAllPlannerData,
+    clearAllPlannerData,
+  };
+}
+
+const defaultStorage = createPlannerStorage();
+
+export const saveGoal = defaultStorage.saveGoal;
+export const getGoal = defaultStorage.getGoal;
+export const listGoals = defaultStorage.listGoals;
+export const deleteGoal = defaultStorage.deleteGoal;
+export const saveMesocycle = defaultStorage.saveMesocycle;
+export const getMesocycle = defaultStorage.getMesocycle;
+export const listMesocycles = defaultStorage.listMesocycles;
+export const deleteMesocycle = defaultStorage.deleteMesocycle;
+export const saveAvailabilityTemplate = defaultStorage.saveAvailabilityTemplate;
+export const getAvailabilityTemplate = defaultStorage.getAvailabilityTemplate;
+export const listAvailabilityTemplates = defaultStorage.listAvailabilityTemplates;
+export const deleteAvailabilityTemplate = defaultStorage.deleteAvailabilityTemplate;
+export const saveWeeklyDraft = defaultStorage.saveWeeklyDraft;
+export const getWeeklyDraft = defaultStorage.getWeeklyDraft;
+export const listWeeklyDrafts = defaultStorage.listWeeklyDrafts;
+export const deleteWeeklyDraft = defaultStorage.deleteWeeklyDraft;
+export const recordWeeklyDraftPush = defaultStorage.recordWeeklyDraftPush;
+export const saveSnapshot = defaultStorage.saveSnapshot;
+export const getSnapshot = defaultStorage.getSnapshot;
+export const listSnapshots = defaultStorage.listSnapshots;
+export const deleteSnapshot = defaultStorage.deleteSnapshot;
+export const exportAllPlannerData = defaultStorage.exportAllPlannerData;
+export const importAllPlannerData = defaultStorage.importAllPlannerData;
+export const clearAllPlannerData = defaultStorage.clearAllPlannerData;
