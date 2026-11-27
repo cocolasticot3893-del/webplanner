@@ -18,7 +18,10 @@ import {
 import {
   BACKUP_SCHEMA,
   DB_NAME,
+  DB_VERSION,
   STORE_NAMES,
+  buildAvailabilityFromFootprint,
+  computeAthleteWeeklyFootprint,
   createPlannerStorage,
 } from "../storage.js";
 
@@ -305,18 +308,31 @@ describe("plannerVault.js — coffre-fort partagé et réglages WebPlanner", () 
     const afterReset = vault.resetVault();
     assert.equal(afterReset.ftpW, PLANNER_VAULT_DEFAULTS.ftpW);
     assert.equal(afterReset.GEMINI_API_KEY, "gem_secret");
+    assert.equal(afterReset.LLM_MODEL, "auto");
+    assert.equal(afterReset.LLM_AUTO_FALLBACK, true);
+
+    const hydrogenVault = vault.saveVault({
+      LLM_MODEL: "gemini-4-hydrogen",
+      LLM_AUTO_FALLBACK: false,
+    });
+    assert.equal(hydrogenVault.LLM_MODEL, "gemini-4-hydrogen");
+    assert.equal(hydrogenVault.LLM_AUTO_FALLBACK, false);
   });
 });
 
-describe("storage.js — base locale WebPlanner (5 stores + backup + anti-pollution)", () => {
-  it("expose webplanner_db_v1 et les 5 stores attendus", () => {
+describe("storage.js — base locale WebPlanner (DB v2 : 8 stores + empreinte 25h + anti-pollution)", () => {
+  it("expose webplanner_db_v1 (v2) et les 8 stores attendus", () => {
     assert.equal(DB_NAME, "webplanner_db_v1");
+    assert.equal(DB_VERSION, 2);
     assert.deepEqual(STORE_NAMES, [
       "goals",
       "mesocycles",
       "availability_templates",
       "weekly_drafts",
       "snapshots",
+      "intervals_activities",
+      "intervals_wellness",
+      "intervals_sync_meta",
     ]);
   });
 
@@ -520,5 +536,92 @@ describe("storage.js — base locale WebPlanner (5 stores + backup + anti-pollut
     assert.equal(Object.hasOwn(restoredGoal, "__proto__"), false);
     assert.equal(({}).polluted, undefined);
     assert.equal(({}).evil, undefined);
+  });
+
+  it("gère intervals_activities, intervals_wellness, intervals_sync_meta et computeAthleteWeeklyFootprint (cas 25h/semaine)", async () => {
+    const storage = createPlannerStorage({
+      fallbackStorageKey: "TEST_WP_DB_V2",
+    });
+
+    // Génère 4 semaines complètes à 25h/semaine :
+    // Lun 2h (120m), Mar 3h (180m), Mer 3h (180m), Jeu 3h (180m), Ven 2h (120m), Sam 4h30 (270m) + Dim 7h30 (450m? Non: Sam 270m, Dim 270m, Jeu 180m, Mer 180m, Mar 180m, Lun 120m, Ven 300m -> total = 1500 min = 25h)
+    // Ou plus naturel : Lun 120m, Mar 180m, Mer 150m, Jeu 180m, Ven 120m, Sam 270m, Dim 480m? Non:
+    // Lun 120m (Ride+kBox), Mar 180m (Ride), Mer 180m (Ride), Jeu 180m (Ride), Ven 120m (Ride), Sam 270m (4h30 Ride), Dim 450m?
+    // Mettons : Lun 180m, Mar 180m, Mer 180m, Jeu 180m, Ven 120m, Sam 270m, Dim 390m -> somme = 1500 min = 25.00 h/sem !
+    const weekDayPattern = [
+      { offset: 0, type: "Ride", min: 120, tss: 85 },
+      { offset: 0, type: "WeightTraining", min: 60, tss: 40 },
+      { offset: 1, type: "Ride", min: 180, tss: 145 },
+      { offset: 2, type: "Ride", min: 180, tss: 130 },
+      { offset: 3, type: "Ride", min: 180, tss: 140 },
+      { offset: 4, type: "Ride", min: 120, tss: 80 },
+      { offset: 5, type: "Ride", min: 270, tss: 210 },
+      { offset: 6, type: "Ride", min: 390, tss: 290 },
+    ];
+
+    const activities = [];
+    const baseMonday = new Date("2026-11-02T00:00:00Z"); // Lundi
+    for (let w = 0; w < 4; w++) {
+      for (let i = 0; i < weekDayPattern.length; i++) {
+        const p = weekDayPattern[i];
+        const d = new Date(baseMonday.getTime() + (w * 7 + p.offset) * 86400000);
+        const ymd = d.toISOString().slice(0, 10);
+        activities.push({
+          id: `act_w${w}_${i}`,
+          type: p.type,
+          start_date_local: `${ymd}T08:00:00`,
+          moving_time: p.min * 60,
+          icu_training_load: p.tss,
+        });
+      }
+    }
+    // Activité à moving_time=0 ignorée
+    activities.push({
+      id: "act_zero",
+      type: "Ride",
+      start_date_local: "2026-11-26T08:00:00",
+      moving_time: 0,
+    });
+
+    await storage.upsertIntervalsActivities(activities);
+    await storage.upsertIntervalsWellness([
+      { id: "2026-11-25", ctl: 92, atl: 98, hrv: 68 },
+      { id: "2026-11-26", ctl: 93, atl: 96, hrv: 70 },
+    ]);
+    await storage.saveIntervalsSyncMeta({
+      backfillCompleted: true,
+      lastActivityDate: "2026-11-29",
+      totalActivities: 32,
+    });
+
+    const listedActs = await storage.listIntervalsActivities({
+      oldest: "2026-11-09",
+      newest: "2026-11-22",
+    });
+    assert.equal(listedActs.length, 16);
+    assert.equal((await storage.listIntervalsWellness()).length, 2);
+    assert.equal((await storage.getIntervalsSyncMeta()).backfillCompleted, true);
+
+    const footprint = computeAthleteWeeklyFootprint(
+      await storage.listIntervalsActivities(),
+      { lookbackWeeks: 8, nowIso: "2026-11-29" }
+    );
+
+    assert.equal(footprint.activeWeeksCount, 4);
+    assert.equal(footprint.totalActivitiesAnalyzed, 32);
+    assert.equal(footprint.weeklyHoursAvg, 25);
+    assert.equal(footprint.weeklyMinutesAvg, 1500);
+    assert.equal(footprint.weeklyTssAvg, 1120);
+    assert.equal(footprint.byDayOfWeek.sat.typicalMinutes, 270);
+    assert.equal(footprint.byDayOfWeek.tue.typicalMinutes, 180);
+    assert.deepEqual(footprint.byDayOfWeek.mon.allowedSports, [
+      "Ride",
+      "WeightTraining",
+    ]);
+
+    const calibratedTemplate = buildAvailabilityFromFootprint(footprint);
+    assert.equal(calibratedTemplate.days.sat.availableMinutes, 270);
+    assert.equal(calibratedTemplate.days.tue.availableMinutes, 180);
+    assert.equal(calibratedTemplate.days.mon.equipment.kbox, true);
   });
 });

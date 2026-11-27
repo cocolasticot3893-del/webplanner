@@ -1,0 +1,9 @@
+# Auto-généré par Antigravity depuis C:\Workspace\00_INFRA\DESIGN.md
+# Éditer ce fichier local uniquement pour forcer une exception sur CE projet.
+app_name: "WebPlanner"
+app_monogram: "WP"
+app_archetype: "PHYSIO_HUD"
+accent_override: "#FB7185"
+primary_device: "MOBILE_FIELD_PWA"
+domain_hero_widget: "Jauges Z-Score 28j & Orchestrateur Hebdomadaire Multi-Horizons"
+data_refresh_mode: "LIVE_POLLING"

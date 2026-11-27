@@ -45,6 +45,8 @@ export const SISTER_APP_URLS = DEFAULT_SISTER_APP_URLS;
  * Réglages physiologiques, biomécaniques et liens inter-apps propres à WebPlanner.
  */
 export const PLANNER_VAULT_DEFAULTS = Object.freeze({
+  LLM_MODEL: "auto",
+  LLM_AUTO_FALLBACK: true,
   weightKg: 70,
   ftpW: 250,
   sv1W: 185,
@@ -113,7 +115,23 @@ function normalizeBoundedInt(value, fallback, min, max) {
   return Math.round(normalizePositiveNumber(value, fallback, min, max));
 }
 
+const GEMINI_MODEL_VALUE_RE = /^(auto|gemini-[a-zA-Z0-9._-]+)$/;
+
 const PLANNER_NORMALIZERS = {
+  LLM_MODEL: (value) => {
+    if (typeof value !== "string") return PLANNER_VAULT_DEFAULTS.LLM_MODEL;
+    const trimmed = value.replace(/^models\//, "").trim();
+    if (!trimmed || !GEMINI_MODEL_VALUE_RE.test(trimmed) || trimmed.includes("..")) {
+      return PLANNER_VAULT_DEFAULTS.LLM_MODEL;
+    }
+    return trimmed;
+  },
+  LLM_AUTO_FALLBACK: (value) => {
+    if (value === false || value === "false" || value === 0 || value === "0") {
+      return false;
+    }
+    return true;
+  },
   DRIVE_WEBHOOK_URL: (value) => {
     if (typeof value !== "string" || value.trim().length === 0) return "";
     const trimmed = value.trim();

@@ -7,6 +7,7 @@
  */
 
 import { DEFAULT_SISTER_APP_URLS } from "./plannerVault.js";
+import { computeAthleteWeeklyFootprint } from "./storage.js";
 
 export const INTERVALS_BASE_URL = "https://intervals.icu/api/v1";
 export const WEBPLANNER_EXTERNAL_PREFIX = "webplanner:";
@@ -1183,4 +1184,238 @@ export async function pushWeeklyDraftToIntervals({
 
     throw err;
   }
+}
+
+/**
+ * Décale une date ISO `YYYY-MM-DD` de `deltaDays` jours.
+ * @param {string} ymd
+ * @param {number} deltaDays
+ * @returns {string}
+ */
+function addDaysIso(ymd, deltaDays) {
+  const d = new Date(`${ymd}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + deltaDays);
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * Synchronise la base locale IndexedDB avec Intervals.icu :
+ * - Backfill initial complet (`fullBackfillDays = 365j` activités, `wellnessDays = 180j` wellness)
+ * - Puis synchronisation incrémentale rapide depuis `max(lastActivityDate - 7j, today - 14j)`
+ * - Recalcule l'empreinte hebdomadaire réelle (`computeAthleteWeeklyFootprint`) et met à jour `horizon_snapshot`.
+ *
+ * @param {object} params
+ * @param {string | number} [params.athleteId="0"]
+ * @param {string} params.apiKey
+ * @param {string} [params.todayIso]
+ * @param {object} params.storageApi Instance issue de `createPlannerStorage` (ou export par défaut).
+ * @param {number} [params.fullBackfillDays=365]
+ * @param {number} [params.wellnessDays=180]
+ * @param {typeof globalThis.fetch} [params.fetchImpl=globalThis.fetch]
+ * @param {(progress: Record<string, unknown>) => void} [params.onProgress=null]
+ * @param {number} [params.timeoutMs=20000]
+ * @param {number} [params.maxRetries=3]
+ */
+export async function syncIntervalsDatabase({
+  athleteId = "0",
+  apiKey,
+  todayIso,
+  storageApi,
+  fullBackfillDays = 365,
+  wellnessDays = 180,
+  fetchImpl = globalThis.fetch,
+  onProgress = null,
+  timeoutMs = 20000,
+  maxRetries = 3,
+} = {}) {
+  if (
+    !storageApi ||
+    typeof storageApi.getIntervalsSyncMeta !== "function" ||
+    typeof storageApi.upsertIntervalsActivities !== "function" ||
+    typeof storageApi.upsertIntervalsWellness !== "function"
+  ) {
+    throw new Error("`storageApi` complet requis pour syncIntervalsDatabase.");
+  }
+
+  const today = todayIso ? toIsoDate(todayIso) : toIsoDate(new Date());
+  const meta = await storageApi.getIntervalsSyncMeta();
+  const needsBackfill =
+    !meta ||
+    !meta.backfillCompleted ||
+    (Number(meta.totalActivities) || 0) <= 0;
+
+  let mode = "backfill";
+  let oldestActivities;
+  let oldestWellness;
+
+  if (needsBackfill) {
+    oldestActivities = addDaysIso(
+      today,
+      -Math.max(14, Math.round(Number(fullBackfillDays) || 365))
+    );
+    oldestWellness = addDaysIso(
+      today,
+      -Math.max(14, Math.round(Number(wellnessDays) || 180))
+    );
+  } else {
+    mode = "incremental";
+    const minWindow = addDaysIso(today, -14);
+    const actFloor = meta.lastActivityDate
+      ? addDaysIso(String(meta.lastActivityDate).slice(0, 10), -7)
+      : minWindow;
+    const wellFloor = meta.lastWellnessDate
+      ? addDaysIso(String(meta.lastWellnessDate).slice(0, 10), -7)
+      : minWindow;
+    oldestActivities = actFloor > minWindow ? actFloor : minWindow;
+    oldestWellness = wellFloor > minWindow ? wellFloor : minWindow;
+  }
+
+  const futureEventsNewest = addDaysIso(today, 14);
+  if (typeof onProgress === "function") {
+    onProgress({
+      stage: "fetching",
+      mode,
+      oldestActivities,
+      oldestWellness,
+      newest: today,
+    });
+  }
+
+  const [profile, wellness, activities, plannedEvents] = await Promise.all([
+    fetchAthleteProfile({ athleteId, apiKey, fetchImpl, timeoutMs, maxRetries }),
+    fetchWellnessWindow({
+      athleteId,
+      apiKey,
+      oldest: oldestWellness,
+      newest: today,
+      fetchImpl,
+      timeoutMs,
+      maxRetries,
+    }),
+    fetchActivitiesWindow({
+      athleteId,
+      apiKey,
+      oldest: oldestActivities,
+      newest: today,
+      fetchImpl,
+      timeoutMs,
+      maxRetries,
+    }),
+    fetchPlannedEventsWindow({
+      athleteId,
+      apiKey,
+      oldest: today,
+      newest: futureEventsNewest,
+      fetchImpl,
+      timeoutMs,
+      maxRetries,
+    }),
+  ]);
+
+  if (typeof onProgress === "function") {
+    onProgress({
+      stage: "persisting",
+      mode,
+      activitiesFetched: activities.length,
+      wellnessFetched: wellness.length,
+    });
+  }
+
+  await storageApi.upsertIntervalsActivities(activities);
+  await storageApi.upsertIntervalsWellness(wellness);
+
+  const [allActivities, allWellness, existingSnap] = await Promise.all([
+    storageApi.listIntervalsActivities(),
+    storageApi.listIntervalsWellness(),
+    typeof storageApi.getSnapshot === "function"
+      ? storageApi.getSnapshot("horizon_snapshot")
+      : Promise.resolve(null),
+  ]);
+
+  const athleteFootprint = computeAthleteWeeklyFootprint(allActivities, {
+    lookbackWeeks: 8,
+    nowIso: today,
+  });
+
+  const localSnapData = buildFallbackHorizonSnapshot90d({
+    activities: allActivities,
+    wellness: allWellness,
+    profile,
+    now: `${today}T12:00:00Z`,
+  });
+  localSnapData.athleteFootprint = athleteFootprint;
+
+  let savedSnapshot = existingSnap;
+  if (typeof storageApi.saveSnapshot === "function") {
+    const hasRecentDuckDb =
+      existingSnap &&
+      (existingSnap.source === "duckdb_long_term" ||
+        existingSnap.source === "duckdb") &&
+      existingSnap.data &&
+      typeof existingSnap.data === "object";
+
+    if (!hasRecentDuckDb) {
+      savedSnapshot = await storageApi.saveSnapshot({
+        snapshotKey: "horizon_snapshot",
+        source: "intervals_db_local",
+        updatedAt: localSnapData.generatedAt,
+        data: localSnapData,
+      });
+    } else {
+      const mergedBiomarkers = { ...(existingSnap.data.biomarkers60d ?? {}) };
+      for (const [k, v] of Object.entries(localSnapData.biomarkers60d ?? {})) {
+        if (v && v.count > 0 && (!mergedBiomarkers[k] || v.count >= mergedBiomarkers[k].count)) {
+          mergedBiomarkers[k] = v;
+        }
+      }
+      savedSnapshot = await storageApi.saveSnapshot({
+        snapshotKey: "horizon_snapshot",
+        source: existingSnap.source,
+        updatedAt: localSnapData.generatedAt,
+        data: {
+          ...existingSnap.data,
+          currentLoad:
+            localSnapData.currentLoad?.date
+              ? localSnapData.currentLoad
+              : existingSnap.data.currentLoad,
+          biomarkers60d: mergedBiomarkers,
+          athleteFootprint,
+        },
+      });
+    }
+  }
+
+  const latestActivityDate =
+    allActivities.length > 0
+      ? String(
+          allActivities[allActivities.length - 1].start_date_local ?? ""
+        ).slice(0, 10)
+      : meta?.lastActivityDate ?? null;
+  const latestWellnessDate =
+    allWellness.length > 0
+      ? String(allWellness[allWellness.length - 1].id ?? "")
+      : meta?.lastWellnessDate ?? null;
+
+  const syncMeta = await storageApi.saveIntervalsSyncMeta({
+    backfillCompleted: true,
+    lastMode: mode,
+    lastSyncAt: new Date().toISOString(),
+    lastActivityDate: latestActivityDate || null,
+    lastWellnessDate: latestWellnessDate || null,
+    totalActivities: allActivities.length,
+    totalWellnessDays: allWellness.length,
+  });
+
+  return {
+    mode,
+    profile,
+    activitiesFetched: activities.length,
+    wellnessFetched: wellness.length,
+    totalActivities: allActivities.length,
+    totalWellnessDays: allWellness.length,
+    plannedEvents,
+    athleteFootprint,
+    snapshot: savedSnapshot,
+    syncMeta,
+  };
 }

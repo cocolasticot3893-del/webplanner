@@ -6,7 +6,7 @@
  */
 
 export const DB_NAME = "webplanner_db_v1";
-export const DB_VERSION = 1;
+export const DB_VERSION = 2;
 export const FALLBACK_STORAGE_KEY = "WEBPLANNER_DB_FALLBACK_V1";
 export const BACKUP_SCHEMA = "webplanner_backup_v1";
 export const MAX_IMPORT_JSON_BYTES = 2 * 1024 * 1024;
@@ -17,6 +17,9 @@ export const STORE_CONFIGS = Object.freeze({
   availability_templates: { keyPath: "id" },
   weekly_drafts: { keyPath: "weekKey" },
   snapshots: { keyPath: "snapshotKey" },
+  intervals_activities: { keyPath: "id" },
+  intervals_wellness: { keyPath: "id" },
+  intervals_sync_meta: { keyPath: "key" },
 });
 
 export const STORE_NAMES = Object.freeze(Object.keys(STORE_CONFIGS));
@@ -640,11 +643,233 @@ function sortGoals(goals) {
   });
 }
 
+function computeQuantile(sortedValues, q) {
+  if (!sortedValues.length) return 0;
+  if (sortedValues.length === 1) return sortedValues[0];
+  const pos = (sortedValues.length - 1) * q;
+  const base = Math.floor(pos);
+  const rest = pos - base;
+  const next = sortedValues[base + 1] ?? sortedValues[base];
+  return sortedValues[base] + rest * (next - sortedValues[base]);
+}
+
+function getIsoWeekKeyFromYmd(ymd) {
+  const d = new Date(`${ymd}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return ymd;
+  const dayNum = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(((d - yearStart) / 86400000 + 1) / 7);
+  return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, "0")}`;
+}
+
+/**
+ * Calcule l'empreinte hebdomadaire réelle d'un athlète à partir de ses activités
+ * Intervals.icu sur les `lookbackWeeks` dernières semaines.
+ * @param {Array<Record<string, any>>} activities
+ * @param {object} [options]
+ * @param {number} [options.lookbackWeeks=8]
+ * @param {string} [options.nowIso]
+ */
+export function computeAthleteWeeklyFootprint(
+  activities,
+  { lookbackWeeks = 8, nowIso = new Date().toISOString().slice(0, 10) } = {}
+) {
+  const effectiveLookback = Math.max(1, Math.round(Number(lookbackWeeks) || 8));
+  const endYmd = ISO_DATE_RE.test(String(nowIso).slice(0, 10))
+    ? String(nowIso).slice(0, 10)
+    : new Date().toISOString().slice(0, 10);
+  const endMs = Date.parse(`${endYmd}T23:59:59Z`);
+  const startDate = new Date(`${endYmd}T00:00:00Z`);
+  startDate.setUTCDate(startDate.getUTCDate() - effectiveLookback * 7 + 1);
+  const startYmd = startDate.toISOString().slice(0, 10);
+
+  /** @type {Array<{ date: string, dayKey: string, weekKey: string, type: string, minutes: number, tss: number }>} */
+  const validSessions = [];
+  for (const act of Array.isArray(activities) ? activities : []) {
+    if (!act || typeof act !== "object") continue;
+    const movingSec = Number(act.moving_time ?? act.elapsed_time ?? 0);
+    if (!Number.isFinite(movingSec) || movingSec <= 0) continue;
+    const datePart = String(act.start_date_local ?? act.start_date ?? "").slice(0, 10);
+    if (!ISO_DATE_RE.test(datePart)) continue;
+    const dMs = Date.parse(`${datePart}T12:00:00Z`);
+    if (!Number.isFinite(dMs) || dMs > endMs || datePart < startYmd) continue;
+
+    const utcDay = new Date(`${datePart}T00:00:00Z`).getUTCDay();
+    const dayIdx = utcDay === 0 ? 6 : utcDay - 1;
+    const sport =
+      typeof act.type === "string" && act.type.trim() ? act.type.trim() : "Workout";
+    const tss = Math.max(0, Number(act.icu_training_load) || 0);
+    validSessions.push({
+      date: datePart,
+      dayKey: DAY_KEYS[dayIdx],
+      weekKey: getIsoWeekKeyFromYmd(datePart),
+      type: sport,
+      minutes: movingSec / 60,
+      tss,
+    });
+  }
+
+  const activeWeeks = new Set(validSessions.map((s) => s.weekKey));
+  const activeWeeksCount = activeWeeks.size;
+  const divisorWeeks = activeWeeksCount > 0 ? activeWeeksCount : effectiveLookback;
+
+  let totalMinutes = 0;
+  let totalTss = 0;
+  /** @type {Record<string, number>} */
+  const sportMinutes = {};
+  /** @type {Record<string, Array<{ date: string, type: string, minutes: number, tss: number }>>} */
+  const sessionsByDayKey = Object.fromEntries(DAY_KEYS.map((k) => [k, []]));
+  /** @type {Record<string, number[]>} */
+  const weeklyLongest = new Map();
+  const midweekMinutes = [];
+
+  for (const s of validSessions) {
+    totalMinutes += s.minutes;
+    totalTss += s.tss;
+    sportMinutes[s.type] = (sportMinutes[s.type] ?? 0) + s.minutes;
+    sessionsByDayKey[s.dayKey].push(s);
+
+    const prevMax = weeklyLongest.get(s.weekKey) ?? 0;
+    if (s.minutes > prevMax) weeklyLongest.set(s.weekKey, s.minutes);
+    if (s.dayKey !== "sat" && s.dayKey !== "sun") {
+      midweekMinutes.push(s.minutes);
+    }
+  }
+
+  /** @type {Record<string, number>} */
+  const sportsShare = {};
+  if (totalMinutes > 0) {
+    for (const [sport, mins] of Object.entries(sportMinutes).sort(
+      (a, b) => b[1] - a[1]
+    )) {
+      sportsShare[sport] = Math.round((mins / totalMinutes) * 1000) / 1000;
+    }
+  }
+
+  /** @type {Record<string, any>} */
+  const byDayOfWeek = {};
+  for (const dayKey of DAY_KEYS) {
+    const daySessions = sessionsByDayKey[dayKey];
+    /** @type {Map<string, { minutes: number, tss: number }>} */
+    const perDateTotals = new Map();
+    /** @type {Record<string, number>} */
+    const daySportMins = {};
+
+    for (const s of daySessions) {
+      const prev = perDateTotals.get(s.date) ?? { minutes: 0, tss: 0 };
+      perDateTotals.set(s.date, {
+        minutes: prev.minutes + s.minutes,
+        tss: prev.tss + s.tss,
+      });
+      daySportMins[s.type] = (daySportMins[s.type] ?? 0) + s.minutes;
+    }
+
+    const dayTotalsMin = Array.from(perDateTotals.values())
+      .map((v) => v.minutes)
+      .sort((a, b) => a - b);
+    const dayTotalsTss = Array.from(perDateTotals.values())
+      .map((v) => v.tss)
+      .sort((a, b) => a - b);
+
+    const allowedSports = Object.entries(daySportMins)
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([sp]) => sp);
+
+    byDayOfWeek[dayKey] = {
+      typicalMinutes: Math.round(computeQuantile(dayTotalsMin, 0.5)),
+      p80Minutes: Math.round(computeQuantile(dayTotalsMin, 0.8)),
+      typicalTss: Math.round(computeQuantile(dayTotalsTss, 0.5)),
+      dominantSport: allowedSports[0] ?? null,
+      allowedSports,
+      sessionsPerWeek:
+        Math.round((daySessions.length / divisorWeeks) * 100) / 100,
+    };
+  }
+
+  const sortedLongest = Array.from(weeklyLongest.values()).sort((a, b) => a - b);
+  const sortedMidweek = [...midweekMinutes].sort((a, b) => a - b);
+
+  return {
+    lookbackWeeks: effectiveLookback,
+    activeWeeksCount,
+    totalActivitiesAnalyzed: validSessions.length,
+    weeklyHoursAvg: Math.round((totalMinutes / 60 / divisorWeeks) * 100) / 100,
+    weeklyMinutesAvg: Math.round(totalMinutes / divisorWeeks),
+    weeklyTssAvg: Math.round((totalTss / divisorWeeks) * 10) / 10,
+    weeklySessionsAvg:
+      Math.round((validSessions.length / divisorWeeks) * 100) / 100,
+    typicalLongSessionMin: Math.round(computeQuantile(sortedLongest, 0.5)),
+    typicalMidweekSessionMin: Math.round(computeQuantile(sortedMidweek, 0.5)),
+    sportsShare,
+    byDayOfWeek,
+  };
+}
+
+/**
+ * Construit un gabarit de disponibilités Lun–Dim calé sur l'empreinte réelle de l'athlète.
+ * @param {ReturnType<typeof computeAthleteWeeklyFootprint>} footprint
+ * @param {Record<string, any> | null} [currentTemplate=null]
+ */
+export function buildAvailabilityFromFootprint(
+  footprint,
+  currentTemplate = null
+) {
+  /** @type {Record<string, any>} */
+  const days = {};
+  const byDay = footprint?.byDayOfWeek ?? {};
+
+  for (const dayKey of DAY_KEYS) {
+    const stats = byDay[dayKey] ?? {};
+    const existingDay = currentTemplate?.days?.[dayKey] ?? {};
+    const rawTarget = Math.max(
+      Number(stats.typicalMinutes) || 0,
+      Number(stats.p80Minutes) || 0
+    );
+    const availableMinutes =
+      rawTarget > 0
+        ? Math.min(600, Math.max(30, Math.round(rawTarget / 5) * 5))
+        : Number(existingDay.availableMinutes) || 0;
+
+    const allowedSports =
+      Array.isArray(stats.allowedSports) && stats.allowedSports.length > 0
+        ? [...stats.allowedSports]
+        : Array.isArray(existingDay.allowedSports) &&
+            existingDay.allowedSports.length > 0
+          ? [...existingDay.allowedSports]
+          : ["Ride"];
+
+    const existingEq = existingDay.equipment ?? {};
+    days[dayKey] = {
+      availableMinutes,
+      allowedSports,
+      equipment: {
+        ht: existingEq.ht === undefined ? true : Boolean(existingEq.ht),
+        kbox:
+          existingEq.kbox !== undefined
+            ? Boolean(existingEq.kbox)
+            : allowedSports.includes("WeightTraining"),
+        outdoor:
+          existingEq.outdoor === undefined ? true : Boolean(existingEq.outdoor),
+      },
+    };
+  }
+
+  return {
+    id: currentTemplate?.id ?? "default",
+    name:
+      currentTemplate?.name ??
+      "Gabarit calibré sur historique Intervals.icu",
+    isDefault: true,
+    days,
+  };
+}
+
 /**
  * Crée une instance de stockage WebPlanner (IndexedDB + repli `localStorage` + repli `Map`).
  * @param {object} [config]
  * @param {string} [config.dbName="webplanner_db_v1"]
- * @param {number} [config.dbVersion=1]
+ * @param {number} [config.dbVersion=2]
  * @param {string} [config.fallbackStorageKey="WEBPLANNER_DB_FALLBACK_V1"]
  * @param {() => Date} [config.now]
  * @param {() => string} [config.idGenerator]
@@ -932,7 +1157,45 @@ export function createPlannerStorage({
       );
     }
 
-    return { put, get, getAll, remove, clear };
+    async function putMany(records) {
+      const list = (Array.isArray(records) ? records : []).map((r) =>
+        sanitizePlainValue(r)
+      );
+      if (list.length === 0) return { upsertedCount: 0 };
+
+      return withDb(
+        (db) =>
+          new Promise((resolve, reject) => {
+            const tx = db.transaction(storeName, "readwrite");
+            const store = tx.objectStore(storeName);
+            for (const rec of list) {
+              store.put(rec);
+            }
+            tx.oncomplete = () => resolve({ upsertedCount: list.length });
+            tx.onerror = () =>
+              reject(tx.error || new Error(`Erreur écriture lot ${storeName}`));
+          }),
+        () => {
+          const dbData = readFallbackDb();
+          const byKey = new Map();
+          for (const existing of dbData[storeName]) {
+            if (existing && typeof existing[keyPath] === "string") {
+              byKey.set(existing[keyPath], existing);
+            }
+          }
+          for (const rec of list) {
+            if (rec && typeof rec[keyPath] === "string") {
+              byKey.set(rec[keyPath], rec);
+            }
+          }
+          dbData[storeName] = Array.from(byKey.values());
+          writeFallbackDb(dbData);
+          return { upsertedCount: list.length };
+        }
+      );
+    }
+
+    return { put, putMany, get, getAll, remove, clear };
   }
 
   const goalsStore = storeOps("goals");
@@ -940,6 +1203,9 @@ export function createPlannerStorage({
   const availabilityStore = storeOps("availability_templates");
   const draftsStore = storeOps("weekly_drafts");
   const snapshotsStore = storeOps("snapshots");
+  const activitiesStore = storeOps("intervals_activities");
+  const wellnessStore = storeOps("intervals_wellness");
+  const syncMetaStore = storeOps("intervals_sync_meta");
 
   // --- GOALS ---
   async function saveGoal(goalInput) {
@@ -1124,6 +1390,83 @@ export function createPlannerStorage({
     return snapshotsStore.remove(snapshotKey);
   }
 
+  // --- INTERVALS LOCAL CACHE (DB v2) ---
+  async function upsertIntervalsActivities(activities) {
+    const normalized = [];
+    for (const raw of Array.isArray(activities) ? activities : []) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const clean = sanitizePlainValue(raw);
+      const id =
+        clean.id !== undefined && clean.id !== null
+          ? String(clean.id).trim()
+          : "";
+      if (!id || DANGEROUS_KEYS.has(id)) continue;
+      normalized.push({ ...clean, id });
+    }
+    return activitiesStore.putMany(normalized);
+  }
+
+  async function listIntervalsActivities({ oldest, newest } = {}) {
+    const all = await activitiesStore.getAll();
+    const filtered = all.filter((act) => {
+      const d = String(act.start_date_local ?? act.start_date ?? "").slice(0, 10);
+      if (oldest && d && d < oldest) return false;
+      if (newest && d && d > newest) return false;
+      return true;
+    });
+    return [...filtered].sort((a, b) => {
+      const da = String(a.start_date_local ?? a.start_date ?? "");
+      const db = String(b.start_date_local ?? b.start_date ?? "");
+      if (da !== db) return da.localeCompare(db);
+      return String(a.id ?? "").localeCompare(String(b.id ?? ""));
+    });
+  }
+
+  async function upsertIntervalsWellness(wellnessRows) {
+    const normalized = [];
+    for (const raw of Array.isArray(wellnessRows) ? wellnessRows : []) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const clean = sanitizePlainValue(raw);
+      const id =
+        typeof clean.id === "string" && clean.id.trim()
+          ? clean.id.trim()
+          : typeof clean.date === "string" && clean.date.trim()
+            ? clean.date.trim()
+            : "";
+      if (!id || DANGEROUS_KEYS.has(id)) continue;
+      normalized.push({ ...clean, id });
+    }
+    return wellnessStore.putMany(normalized);
+  }
+
+  async function listIntervalsWellness({ oldest, newest } = {}) {
+    const all = await wellnessStore.getAll();
+    const filtered = all.filter((row) => {
+      const id = String(row.id ?? "");
+      if (oldest && id < oldest) return false;
+      if (newest && id > newest) return false;
+      return true;
+    });
+    return [...filtered].sort((a, b) =>
+      String(a.id ?? "").localeCompare(String(b.id ?? ""))
+    );
+  }
+
+  async function getIntervalsSyncMeta() {
+    return syncMetaStore.get("default");
+  }
+
+  async function saveIntervalsSyncMeta(meta = {}) {
+    const existing = (await syncMetaStore.get("default")) ?? {};
+    const clean = sanitizePlainValue(meta);
+    return syncMetaStore.put({
+      ...existing,
+      ...clean,
+      key: "default",
+      updatedAt: nowIso(),
+    });
+  }
+
   // --- FULL BACKUP EXPORT / IMPORT ---
   async function clearAllPlannerData() {
     await goalsStore.clear();
@@ -1131,17 +1474,31 @@ export function createPlannerStorage({
     await availabilityStore.clear();
     await draftsStore.clear();
     await snapshotsStore.clear();
+    await activitiesStore.clear();
+    await wellnessStore.clear();
+    await syncMetaStore.clear();
   }
 
   async function exportAllPlannerData({ pretty = true } = {}) {
-    const [goals, mesocycles, availability_templates, weekly_drafts, snapshots] =
-      await Promise.all([
-        listGoals(),
-        listMesocycles(),
-        listAvailabilityTemplates(),
-        listWeeklyDrafts(),
-        listSnapshots(),
-      ]);
+    const [
+      goals,
+      mesocycles,
+      availability_templates,
+      weekly_drafts,
+      snapshots,
+      intervals_activities,
+      intervals_wellness,
+      intervals_sync_meta,
+    ] = await Promise.all([
+      listGoals(),
+      listMesocycles(),
+      listAvailabilityTemplates(),
+      listWeeklyDrafts(),
+      listSnapshots(),
+      listIntervalsActivities(),
+      listIntervalsWellness(),
+      syncMetaStore.getAll(),
+    ]);
 
     const payload = {
       schema: BACKUP_SCHEMA,
@@ -1153,6 +1510,9 @@ export function createPlannerStorage({
         availability_templates,
         weekly_drafts,
         snapshots,
+        intervals_activities,
+        intervals_wellness,
+        intervals_sync_meta,
       },
     };
 
@@ -1204,6 +1564,9 @@ export function createPlannerStorage({
       availability_templates: 0,
       weekly_drafts: 0,
       snapshots: 0,
+      intervals_activities: 0,
+      intervals_wellness: 0,
+      intervals_sync_meta: 0,
     };
 
     if (Array.isArray(stores.goals)) {
@@ -1236,6 +1599,22 @@ export function createPlannerStorage({
         counts.snapshots += 1;
       }
     }
+    if (Array.isArray(stores.intervals_activities)) {
+      const res = await upsertIntervalsActivities(stores.intervals_activities);
+      counts.intervals_activities = res.upsertedCount;
+    }
+    if (Array.isArray(stores.intervals_wellness)) {
+      const res = await upsertIntervalsWellness(stores.intervals_wellness);
+      counts.intervals_wellness = res.upsertedCount;
+    }
+    if (Array.isArray(stores.intervals_sync_meta)) {
+      for (const item of stores.intervals_sync_meta) {
+        if (item && typeof item === "object") {
+          await syncMetaStore.put({ key: "default", ...item });
+          counts.intervals_sync_meta += 1;
+        }
+      }
+    }
 
     return counts;
   }
@@ -1266,6 +1645,12 @@ export function createPlannerStorage({
     getSnapshot,
     listSnapshots,
     deleteSnapshot,
+    upsertIntervalsActivities,
+    listIntervalsActivities,
+    upsertIntervalsWellness,
+    listIntervalsWellness,
+    getIntervalsSyncMeta,
+    saveIntervalsSyncMeta,
     exportAllPlannerData,
     importAllPlannerData,
     clearAllPlannerData,
@@ -1295,6 +1680,12 @@ export const saveSnapshot = defaultStorage.saveSnapshot;
 export const getSnapshot = defaultStorage.getSnapshot;
 export const listSnapshots = defaultStorage.listSnapshots;
 export const deleteSnapshot = defaultStorage.deleteSnapshot;
+export const upsertIntervalsActivities = defaultStorage.upsertIntervalsActivities;
+export const listIntervalsActivities = defaultStorage.listIntervalsActivities;
+export const upsertIntervalsWellness = defaultStorage.upsertIntervalsWellness;
+export const listIntervalsWellness = defaultStorage.listIntervalsWellness;
+export const getIntervalsSyncMeta = defaultStorage.getIntervalsSyncMeta;
+export const saveIntervalsSyncMeta = defaultStorage.saveIntervalsSyncMeta;
 export const exportAllPlannerData = defaultStorage.exportAllPlannerData;
 export const importAllPlannerData = defaultStorage.importAllPlannerData;
 export const clearAllPlannerData = defaultStorage.clearAllPlannerData;

@@ -94,5 +94,41 @@ describe("WebPlanner PWA — câblage ESM, Service Worker et sécurité DOM/CSP"
     );
     assert.equal(manifest.start_url, "./index.html");
     assert.equal(manifest.icons[0].src, "./icon.svg");
+    assert.equal(manifest.background_color, "#0C0B0A");
+    assert.equal(manifest.theme_color, "#0C0B0A");
+  });
+
+  it("respecte DESIGN.md (PHYSIO_HUD), .design-profile.yaml, sw.js v2 et les IDs Lot C", () => {
+    const yaml = readFileSync(join(ROOT_DIR, ".design-profile.yaml"), "utf8");
+    assert.ok(yaml.includes('app_archetype: "PHYSIO_HUD"'));
+    assert.ok(yaml.includes('accent_override: "#FB7185"'));
+    assert.ok(yaml.includes('app_monogram: "WP"'));
+
+    const sw = readFileSync(join(ROOT_DIR, "sw.js"), "utf8");
+    assert.ok(sw.includes('const CACHE_NAME = "webplanner-v2"'));
+
+    const css = readFileSync(join(ROOT_DIR, "styles.css"), "utf8");
+    assert.ok(css.includes("#0C0B0A"));
+    assert.ok(css.includes("#FB7185"));
+    assert.ok(css.includes("color-scheme: dark"));
+    assert.ok(css.includes(":user-invalid"));
+
+    const html = readFileSync(join(ROOT_DIR, "index.html"), "utf8");
+    for (const id of [
+      "zscore-gauges-panel",
+      "empty-state-panel",
+      "preview-demo-btn",
+      "demo-preview-bar",
+      "week-baseline-comparison",
+      "calibrate-avail-btn",
+      "nl-goals-input",
+      "parse-nl-goals-btn",
+      "vault-llm-model-select",
+      "vault-llm-autofallback",
+      "detect-gemini-models-btn",
+      "force-backfill-btn",
+    ]) {
+      assert.ok(html.includes(`id="${id}"`), `ID Lot C manquant dans index.html : ${id}`);
+    }
   });
 });

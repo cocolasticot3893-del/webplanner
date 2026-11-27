@@ -298,80 +298,235 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
     }
 
     case "TEMPO_SST": {
-      const reps = clip(Math.round(Number(params.reps) || 3), 2, 5);
-      const workMin = clip(Math.round((durationMin - 25 - (reps - 1) * 5) / reps), 8, 20);
-      durationMin = 25 + reps * workMin + Math.max(0, reps - 1) * 5;
-      name = `Tempo / SweetSpot Durabilité ${reps}x${workMin}m`;
-      cues = [
-        "Pôle Z2 Seiler (0.55 < DFA a1 <= 0.75).",
-        "Surveiller dérive Pa:Hr < 5 % et stabilité Rf/VT TymeWear.",
-      ];
-      lines = [
-        "Warmup",
-        "- Echauffement progressif 15m ramp 50-72% 90rpm",
-        "",
-        `Main set ${reps}x`,
-        `- Tempo/SweetSpot durabilite ${workMin}m 84-92% 88-92rpm`,
-        "- Recup active Z1 5m 55-62% 85rpm",
-        "",
-        "Cooldown",
-        "- Retour au calme 10m ramp 62-45% 85rpm",
-      ];
+      const targetDur = durationMin;
+      if (targetDur <= 85) {
+        const reps = clip(Math.round(Number(params.reps) || 3), 2, 5);
+        const workMin = clip(Math.round((targetDur - 25 - (reps - 1) * 5) / reps), 8, 20);
+        durationMin = 25 + reps * workMin + Math.max(0, reps - 1) * 5;
+        name = `Tempo / SweetSpot Durabilité ${reps}x${workMin}m`;
+        cues = [
+          "Pôle Z2 Seiler (0.55 < DFA a1 <= 0.75).",
+          "Surveiller dérive Pa:Hr < 5 % et stabilité Rf/VT TymeWear.",
+        ];
+        lines = [
+          "Warmup",
+          "- Echauffement progressif 15m ramp 50-72% 90rpm",
+          "",
+          `Main set ${reps}x`,
+          `- Tempo/SweetSpot durabilite ${workMin}m 84-92% 88-92rpm`,
+          "- Recup active Z1 5m 55-62% 85rpm",
+          "",
+          "Cooldown",
+          "- Retour au calme 10m ramp 62-45% 85rpm",
+        ];
+      } else {
+        // Longue séance clé (90–240+ min) : bloc SST borné + volume aérobie SV1 avant/après
+        const reps = clip(Math.round(Number(params.reps) || (targetDur >= 150 ? 4 : 3)), 2, 4);
+        const workMin = clip(Math.round(Number(params.workMin) || 15), 10, 20);
+        const blockMin = reps * workMin + Math.max(0, reps - 1) * 5;
+        const extraSv1 = Math.max(0, targetDur - 25 - blockMin);
+        const preSv1 = Math.round(extraSv1 * 0.45);
+        const postSv1 = extraSv1 - preSv1;
+        durationMin = 25 + blockMin + extraSv1;
+        const intensityMin = reps * workMin;
+        estimatedIf = Number(
+          clip(
+            Math.sqrt(
+              (intensityMin * 0.88 * 0.88 +
+                (durationMin - intensityMin) * 0.68 * 0.68) /
+                durationMin
+            ),
+            0.68,
+            0.88
+          ).toFixed(2)
+        );
+        name = `Tempo / SweetSpot ${reps}x${workMin}m + Socle SV1 (${formatIcuDuration(durationMin)})`;
+        cues = [
+          "Pôle Z2 Seiler (0.55 < DFA a1 <= 0.75) encadré par du volume aérobie SV1 (durabilité).",
+          "Surveiller dérive Pa:Hr < 5 % et stabilité Rf/VT TymeWear sur la fin de sortie.",
+        ];
+        lines = [
+          "Warmup",
+          "- Echauffement progressif 15m ramp 50-72% 90rpm",
+          ...(preSv1 > 0
+            ? [`- Endurance aerobie SV1 pre-bloc ${formatIcuDuration(preSv1)} ${zones.sv1Low}-${zones.sv1High}% 88-92rpm`]
+            : []),
+          "",
+          `Main set ${reps}x`,
+          `- Tempo/SweetSpot durabilite ${workMin}m 84-92% 88-92rpm`,
+          "- Recup active Z1 5m 55-62% 85rpm",
+          "",
+          ...(postSv1 > 0
+            ? [
+                "Main set",
+                `- Endurance durabilite SV1 post-bloc ${formatIcuDuration(postSv1)} ${zones.sv1Low}-${zones.sv1High}% 88-92rpm`,
+                "",
+              ]
+            : []),
+          "Cooldown",
+          "- Retour au calme 10m ramp 62-45% 85rpm",
+        ];
+      }
       break;
     }
 
     case "THRESHOLD_SV2": {
-      const reps = clip(Math.round(Number(params.reps) || 4), 2, 6);
-      const workMin = clip(Math.round((durationMin - 30 - reps * 4) / reps), 5, 12);
-      durationMin = 30 + reps * (workMin + 4);
+      const targetDur = durationMin;
       const isRun = sport === "Run";
-      name = `Seuil Croisé SV2 ${reps}x${workMin}m`;
-      cues = [
-        "Point de bascule SV2 (DFA a1 ~ 0.45-0.55).",
-        "Réduire la consigne de 5-10 W si hyperventilation précoce VE/VCO2.",
-      ];
-      lines = isRun
-        ? [
-            "Warmup",
-            "- Echauffement progressif 15m 68-78% Pace",
-            "- Acceleration seuil 1m 95% Pace",
-            "- Recup trottinee 4m 65% Pace",
-            "",
-            `Main set ${reps}x`,
-            `- Seuil SV2 (a1 ~ 0.50) ${workMin}m 96-102% Pace`,
-            "- Recup Z1 4m 68% Pace",
-            "",
-            "Cooldown",
-            "- Retour au calme 10m 65% Pace",
-          ]
-        : [
-            "Warmup",
-            "- Echauffement 15m ramp 50-75% 90rpm",
-            "- Deblocage court 1m 105% 95rpm",
-            "- Recup 4m 55% 85rpm",
-            "",
-            `Main set ${reps}x`,
-            `- Seuil SV2 (cible DFA a1 ~ 0.50, veille TymeWear Rf/VT) ${workMin}m ${zones.sv2Low}-${zones.sv2High}% 90rpm`,
-            "- Contre-effort Z1 4m 52-58% 85rpm",
-            "",
-            "Cooldown",
-            "- Retour au calme 10m ramp 60-45% 85rpm",
-          ];
+      if (targetDur <= 85) {
+        const reps = clip(Math.round(Number(params.reps) || 4), 2, 6);
+        const workMin = clip(Math.round((targetDur - 30 - reps * 4) / reps), 5, 12);
+        durationMin = 30 + reps * (workMin + 4);
+        name = `Seuil Croisé SV2 ${reps}x${workMin}m`;
+        cues = [
+          "Point de bascule SV2 (DFA a1 ~ 0.45-0.55).",
+          "Réduire la consigne de 5-10 W si hyperventilation précoce VE/VCO2.",
+        ];
+        lines = isRun
+          ? [
+              "Warmup",
+              "- Echauffement progressif 15m 68-78% Pace",
+              "- Acceleration seuil 1m 95% Pace",
+              "- Recup trottinee 4m 65% Pace",
+              "",
+              `Main set ${reps}x`,
+              `- Seuil SV2 (a1 ~ 0.50) ${workMin}m 96-102% Pace`,
+              "- Recup Z1 4m 68% Pace",
+              "",
+              "Cooldown",
+              "- Retour au calme 10m 65% Pace",
+            ]
+          : [
+              "Warmup",
+              "- Echauffement 15m ramp 50-75% 90rpm",
+              "- Deblocage court 1m 105% 95rpm",
+              "- Recup 4m 55% 85rpm",
+              "",
+              `Main set ${reps}x`,
+              `- Seuil SV2 (cible DFA a1 ~ 0.50, veille TymeWear Rf/VT) ${workMin}m ${zones.sv2Low}-${zones.sv2High}% 90rpm`,
+              "- Contre-effort Z1 4m 52-58% 85rpm",
+              "",
+              "Cooldown",
+              "- Retour au calme 10m ramp 60-45% 85rpm",
+            ];
+      } else {
+        // Longue séance seuil SV2 (90–240+ min) : intensité SV2 bornée <= 45 min + volume SV1
+        const reps = clip(Math.round(Number(params.reps) || 3), 2, 4);
+        const workMin = clip(Math.round(Number(params.workMin) || (targetDur >= 150 ? 15 : 10)), 8, 15);
+        const coreDur = 30 + reps * (workMin + 4);
+        const extraSv1 = Math.max(0, targetDur - coreDur);
+        const preSv1 = Math.round(extraSv1 * 0.45);
+        const postSv1 = extraSv1 - preSv1;
+        durationMin = coreDur + extraSv1;
+        const intensityMin = reps * workMin;
+        estimatedIf = Number(
+          clip(
+            Math.sqrt(
+              (intensityMin * 0.95 * 0.95 +
+                (durationMin - intensityMin) * 0.68 * 0.68) /
+                durationMin
+            ),
+            0.68,
+            0.90
+          ).toFixed(2)
+        );
+        name = `Seuil SV2 ${reps}x${workMin}m + Durabilité SV1 (${formatIcuDuration(durationMin)})`;
+        cues = [
+          `Bloc SV2 borné (${intensityMin} min effectives, DFA a1 ~ 0.45-0.55) intégré sur base SV1.`,
+          "Réduire la consigne de 5-10 W si hyperventilation précoce VE/VCO2.",
+        ];
+        lines = isRun
+          ? [
+              "Warmup",
+              "- Echauffement progressif 15m 68-78% Pace",
+              ...(preSv1 > 0
+                ? [`- Endurance SV1 pre-seuil ${formatIcuDuration(preSv1)} 74-80% Pace`]
+                : []),
+              "- Acceleration seuil 1m 95% Pace",
+              "- Recup trottinee 4m 65% Pace",
+              "",
+              `Main set ${reps}x`,
+              `- Seuil SV2 (a1 ~ 0.50) ${workMin}m 96-102% Pace`,
+              "- Recup Z1 4m 68% Pace",
+              "",
+              ...(postSv1 > 0
+                ? [
+                    "Main set",
+                    `- Endurance durabilite SV1 post-seuil ${formatIcuDuration(postSv1)} 74-80% Pace`,
+                    "",
+                  ]
+                : []),
+              "Cooldown",
+              "- Retour au calme 10m 65% Pace",
+            ]
+          : [
+              "Warmup",
+              "- Echauffement 15m ramp 50-75% 90rpm",
+              ...(preSv1 > 0
+                ? [`- Endurance SV1 pre-seuil ${formatIcuDuration(preSv1)} ${zones.sv1Low}-${zones.sv1High}% 88-92rpm`]
+                : []),
+              "- Deblocage court 1m 105% 95rpm",
+              "- Recup 4m 55% 85rpm",
+              "",
+              `Main set ${reps}x`,
+              `- Seuil SV2 (cible DFA a1 ~ 0.50, veille TymeWear Rf/VT) ${workMin}m ${zones.sv2Low}-${zones.sv2High}% 90rpm`,
+              "- Contre-effort Z1 4m 52-58% 85rpm",
+              "",
+              ...(postSv1 > 0
+                ? [
+                    "Main set",
+                    `- Endurance durabilite SV1 post-seuil ${formatIcuDuration(postSv1)} ${zones.sv1Low}-${zones.sv1High}% 88-92rpm`,
+                    "",
+                  ]
+                : []),
+              "Cooldown",
+              "- Retour au calme 10m ramp 60-45% 85rpm",
+            ];
+      }
       break;
     }
 
     case "VO2MAX_TABATA": {
       const mode = String(params.mode ?? "30_15").toLowerCase();
-      if (mode === "tabata") {
-        durationMin = Math.max(35, durationMin);
-        name = "Tabata / VO2max Court (tabatapro-pwa)";
+      const isTabata = mode === "tabata";
+      const baseCoreMin = isTabata ? 43 : 47;
+      durationMin = Math.max(isTabata ? 35 : 45, durationMin);
+      const extraSv1 = durationMin > 65 ? Math.max(0, durationMin - baseCoreMin) : 0;
+      const preSv1 = Math.round(extraSv1 * 0.40);
+      const postSv1 = extraSv1 - preSv1;
+
+      if (extraSv1 > 0) {
+        const redZoneMin = isTabata ? 6 : 8;
+        estimatedIf = Number(
+          clip(
+            Math.sqrt(
+              (redZoneMin * 1.15 * 1.15 +
+                (durationMin - redZoneMin) * 0.68 * 0.68) /
+                durationMin
+            ),
+            0.68,
+            0.92
+          ).toFixed(2)
+        );
+      }
+
+      if (isTabata) {
+        name =
+          extraSv1 > 0
+            ? `Tabata / VO2max Court + SV1 (${formatIcuDuration(durationMin)})`
+            : "Tabata / VO2max Court (tabatapro-pwa)";
         cues = [
           "Efforts < 3 min : piloter exclusivement à la puissance (% FTP) et cadence.",
-          "Lancer l'automate chrono via tabatapro-pwa.",
+          extraSv1 > 0
+            ? "Volume rouge >SV2 borné (~5m20s effectives), entouré d'endurance SV1 (durabilité)."
+            : "Lancer l'automate chrono via tabatapro-pwa.",
         ];
         lines = [
           "Warmup",
           "- Echauffement progressif 15m ramp 50-75% 92rpm",
+          ...(preSv1 > 0
+            ? [`- Endurance SV1 pre-VO2 ${formatIcuDuration(preSv1)} ${zones.sv1Low}-${zones.sv1High}% 88-92rpm`]
+            : []),
           "- Deblocage 2m 95% 95rpm",
           "- Recup 3m 52% 85rpm",
           "",
@@ -386,19 +541,33 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
           "- Tabata VO2max Bloc 2 20s 130-150% 105rpm",
           "- Recup legere 10s 40% 80rpm",
           "",
+          ...(postSv1 > 0
+            ? [
+                "Main set",
+                `- Endurance durabilite SV1 post-VO2 ${formatIcuDuration(postSv1)} ${zones.sv1Low}-${zones.sv1High}% 88-92rpm`,
+                "",
+              ]
+            : []),
           "Cooldown",
           "- Retour au calme 10m ramp 58-45% 85rpm",
         ];
       } else {
-        durationMin = Math.max(45, durationMin);
-        name = "VO2max Intermittent 30/15 (Pôle Z3)";
+        name =
+          extraSv1 > 0
+            ? `VO2max Intermittent 30/15 + SV1 (${formatIcuDuration(durationMin)})`
+            : "VO2max Intermittent 30/15 (Pôle Z3)";
         cues = [
           "Pôle Z3 Seiler (DFA a1 < 0.50), maintien cadence haute 95-100 rpm.",
-          "Surveiller VE/Rf TymeWear sans dérive posturale.",
+          extraSv1 > 0
+            ? "Temps en zone rouge >SV2 borné à 8 min effectives, entouré d'endurance SV1."
+            : "Surveiller VE/Rf TymeWear sans dérive posturale.",
         ];
         lines = [
           "Warmup",
           "- Echauffement progressif 15m ramp 50-75% 92rpm",
+          ...(preSv1 > 0
+            ? [`- Endurance SV1 pre-VO2 ${formatIcuDuration(preSv1)} ${zones.sv1Low}-${zones.sv1High}% 88-92rpm`]
+            : []),
           "- Mise en action 2m 95% 95rpm",
           "- Recup 3m 52% 85rpm",
           "",
@@ -413,6 +582,13 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
           "- VO2max 30/15 Bloc 2 30s 115-125% 98rpm",
           "- Recup active 15s 50% 85rpm",
           "",
+          ...(postSv1 > 0
+            ? [
+                "Main set",
+                `- Endurance durabilite SV1 post-VO2 ${formatIcuDuration(postSv1)} ${zones.sv1Low}-${zones.sv1High}% 88-92rpm`,
+                "",
+              ]
+            : []),
           "Cooldown",
           "- Retour au calme 10m ramp 58-45% 85rpm",
         ];
@@ -450,17 +626,25 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
       durationMin = Math.max(75, durationMin);
       const carbsGPerH = clip(Math.round(Number(params.carbsGPerH) || 85), 80, 90);
       const sugarRatio = params.sugarRatio === "2:1" ? "2:1" : "1:0.8";
-      const mainMin = Math.max(45, durationMin - 25);
+      const recallReps = durationMin >= 270 ? 4 : durationMin >= 150 ? 3 : 2;
+      const mainMin = Math.max(25, durationMin - 25 - recallReps * 15);
+      const totalHours = durationMin / 60;
+      const totalCarbsG = Math.round(carbsGPerH * totalHours);
+      const totalHydrationMl = Math.round(600 * totalHours);
+      const totalSodiumMg = Math.round(500 * totalHours);
       nutritionProtocol = {
         carbsGPerH,
+        totalCarbsG,
         sugarRatio,
         hydrationMlPerH: 600,
+        totalHydrationMl,
         sodiumMgPerH: 500,
+        totalSodiumMg,
         dietMatrix: "vegetarienne_pesco_sans_gelatine",
       };
-      name = `Sortie Longue ${formatIcuDuration(durationMin)} (${carbsGPerH} g/h ${sugarRatio})`;
+      name = `Sortie Longue ${formatIcuDuration(durationMin)} (${carbsGPerH} g/h · ${totalCarbsG} g ${sugarRatio})`;
       cues = [
-        `Protocole glucidique ${carbsGPerH} g/h Malto:Fructose ${sugarRatio} (zéro gélatine animale).`,
+        `Protocole glucidique ${carbsGPerH} g/h x ${totalHours.toFixed(1)}h = ${totalCarbsG} g glucides totaux Malto:Fructose ${sugarRatio} (zéro gélatine animale).`,
         "Protéines post-effort végétariennes/pesco (whey, œufs, tempeh ou poisson).",
       ];
       lines = [
@@ -468,10 +652,10 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
         "- Echauffement progressif 15m ramp 50-65% 88rpm",
         "",
         "Main set",
-        `- Endurance longue (${carbsGPerH} g/h Malto:Fructose ${sugarRatio}, matrice vegetarienne/pesco sans gelatine, 600 ml/h + 500 mg Na+/h) ${formatIcuDuration(mainMin)} ${zones.sv1Low}-${zones.sv1High}% 90rpm`,
+        `- Endurance longue (${carbsGPerH} g/h = ${totalCarbsG} g glucides totaux, Malto:Fructose ${sugarRatio}, matrice vegetarienne/pesco sans gelatine, ${totalHydrationMl} ml + ${totalSodiumMg} mg Na+) ${formatIcuDuration(mainMin)} ${zones.sv1Low}-${zones.sv1High}% 90rpm`,
         "",
-        "Main set 3x",
-        "- Rappel cadence/couple Z2 bas (45/90/135e min) 5m 78-84% 85rpm",
+        `Main set ${recallReps}x`,
+        "- Rappel cadence/couple Z2 bas (toutes les 45-60 min) 5m 78-84% 85rpm",
         "- Retour Z1 metabolique 10m 62-68% 90rpm",
         "",
         "Cooldown",

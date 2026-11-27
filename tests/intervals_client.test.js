@@ -3,6 +3,14 @@ import assert from "node:assert/strict";
 
 import { createOutbox } from "../outbox.js";
 import { DEFAULT_SISTER_APP_URLS } from "../plannerVault.js";
+import { createPlannerStorage } from "../storage.js";
+import {
+  HYDROGEN_MODEL_ID,
+  buildModelFallbackChain,
+  generateCoachBriefingWithGemini,
+  parseGoalsDeterministicFallback,
+  parseGoalsFromNaturalLanguageWithGemini,
+} from "../geminiCoach.js";
 import {
   CUSTOM_WELLNESS_FIELDS,
   buildBasicAuthHeader,
@@ -16,6 +24,7 @@ import {
   formatDraftItemToIntervalEvent,
   normalizeAthleteId,
   pushWeeklyDraftToIntervals,
+  syncIntervalsDatabase,
 } from "../intervalsPlannerClient.js";
 
 describe("intervalsPlannerClient — auth, backoff 429/5xx, anti-injection & anti-pollution", () => {
@@ -427,5 +436,278 @@ describe("intervalsPlannerClient — diff sécurisé, WORKOUT vs NOTE & repli ou
     assert.equal(offlineRes.queuedOffline, true);
     assert.equal(offlineRes.outboxEntry.external_id, "webplanner:batch:2026-W49");
     assert.equal(await outbox.countOutbox(), 1);
+  });
+
+  it("syncIntervalsDatabase exécute le backfill 365j puis la sync incrémentale rapide", async () => {
+    const storage = createPlannerStorage({
+      fallbackStorageKey: "TEST_WP_SYNC_DB",
+    });
+    const calledUrls = [];
+
+    const mockFetch = async (url) => {
+      calledUrls.push(url);
+      if (url.includes("/wellness")) {
+        return new Response(
+          JSON.stringify([
+            { id: "2026-11-25", ctl: 70, atl: 65, hrv: 66, restingHR: 47 },
+            { id: "2026-11-26", ctl: 71, atl: 66, hrv: 68, restingHR: 46 },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/activities")) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: "a1",
+              type: "Ride",
+              name: "Sortie Base",
+              start_date_local: "2026-11-21T09:00:00",
+              moving_time: 10800,
+              icu_training_load: 150,
+            },
+            {
+              id: "a2",
+              type: "Ride",
+              name: "Sortie Seuil",
+              start_date_local: "2026-11-25T17:00:00",
+              moving_time: 5400,
+              icu_training_load: 95,
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/events")) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: "ev_1",
+              category: "RACE_A",
+              name: "Course Test",
+              start_date_local: "2026-12-05T09:00:00",
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          id: "i42",
+          name: "Alex",
+          icu_weight: 70,
+          sportSettings: [{ types: ["Ride"], ftp: 300 }],
+        }),
+        { status: 200 }
+      );
+    };
+
+    // 1. Premier appel -> backfill complet 365j / 180j
+    const firstSync = await syncIntervalsDatabase({
+      athleteId: "i42",
+      apiKey: "key_sync",
+      todayIso: "2026-11-26",
+      storageApi: storage,
+      fetchImpl: mockFetch,
+    });
+
+    assert.equal(firstSync.mode, "backfill");
+    assert.equal(firstSync.totalActivities, 2);
+    assert.equal(firstSync.totalWellnessDays, 2);
+    assert.equal(firstSync.plannedEvents.length, 1);
+    assert.equal(firstSync.snapshot.source, "intervals_db_local");
+    assert.ok(
+      calledUrls.some((u) => u.includes("/activities?oldest=2025-11-26&newest=2026-11-26"))
+    );
+    assert.ok(
+      calledUrls.some((u) => u.includes("/wellness?oldest=2026-05-30&newest=2026-11-26"))
+    );
+    assert.ok(
+      calledUrls.some((u) => u.includes("/events?oldest=2026-11-26&newest=2026-12-10"))
+    );
+
+    // 2. Second appel -> incrémental depuis max(2026-11-25 - 7j = 2026-11-18, 2026-11-26 - 14j = 2026-11-12) = 2026-11-18
+    calledUrls.length = 0;
+    const secondSync = await syncIntervalsDatabase({
+      athleteId: "i42",
+      apiKey: "key_sync",
+      todayIso: "2026-11-26",
+      storageApi: storage,
+      fetchImpl: mockFetch,
+    });
+
+    assert.equal(secondSync.mode, "incremental");
+    assert.ok(
+      calledUrls.some((u) => u.includes("/activities?oldest=2026-11-18&newest=2026-11-26"))
+    );
+  });
+});
+
+describe("geminiCoach.js — auto-switch gemini-4-hydrogen et traducteur d'objectifs", () => {
+  it("place gemini-4-hydrogen en tête en mode auto et bascule sur gemini-3.5-flash en cas de 404", async () => {
+    const chain = buildModelFallbackChain("auto");
+    assert.equal(chain[0], HYDROGEN_MODEL_ID);
+    assert.equal(chain[1], "gemini-3.5-flash");
+
+    const triedEndpoints = [];
+    const briefing = await generateCoachBriefingWithGemini({
+      enabled: true,
+      apiKey: "gem_test_key",
+      model: "auto",
+      autoFallback: true,
+      weeklyDraft: {
+        weekKey: "2026-W49",
+        summary: { totalTss: 420 },
+        sessions: [
+          {
+            date: "2026-12-01",
+            category: "WORKOUT",
+            type: "Ride",
+            name: "Endurance SV1",
+            durationMin: 90,
+          },
+        ],
+      },
+      fetchImpl: async (url) => {
+        triedEndpoints.push(url);
+        if (url.includes("gemini-4-hydrogen:generateContent")) {
+          return new Response("Not Found", { status: 404 });
+        }
+        if (url.includes("?pageSize=100")) {
+          return new Response(
+            JSON.stringify({
+              models: [
+                {
+                  name: "models/gemini-3.5-flash",
+                  supportedGenerationMethods: ["generateContent"],
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        weekBriefing: "Semaine solide après bascule auto.",
+                        nutritionReminder: "85 g/h Malto:Fructose 1:0.8.",
+                        mentalCue: "Quiet Eye 2 min.",
+                        dayNotes: [{ date: "2026-12-01", note: "Z1 nasal." }],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      },
+    });
+
+    assert.equal(briefing.source, "GEMINI");
+    assert.equal(briefing.model, "gemini-3.5-flash");
+    assert.equal(briefing.switchedFrom, "gemini-4-hydrogen");
+    assert.ok(triedEndpoints.some((u) => u.includes("gemini-4-hydrogen")));
+    assert.ok(triedEndpoints.some((u) => u.includes("gemini-3.5-flash")));
+  });
+
+  it("parseGoalsFromNaturalLanguageWithGemini bascule sur modèle valide et parseGoalsDeterministicFallback fonctionne hors-ligne", async () => {
+    const parsedGemini = await parseGoalsFromNaturalLanguageWithGemini({
+      text: "Je veux préparer l'Étape du Tour le 18 juillet 2027 avec 20h/sem et monter mon SV2 à 370W",
+      todayIso: "2026-11-27",
+      apiKey: "gem_test_key",
+      model: "auto",
+      fetchImpl: async (url) => {
+        if (url.includes("gemini-4-hydrogen:generateContent")) {
+          return new Response("Unavailable", { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        summary: "Plan structuré vers l'Étape du Tour.",
+                        goals: [
+                          {
+                            title: "Étape du Tour 2027",
+                            horizon: "long",
+                            category: "event",
+                            priority: "A",
+                            targetDate: "2027-07-18",
+                            targetCtl: 95,
+                          },
+                          {
+                            title: "Progression SV2 370 W",
+                            horizon: "medium",
+                            category: "physio",
+                            priority: "B",
+                            metricKey: "sv2W",
+                            targetValue: 370,
+                          },
+                        ],
+                        suggestedMesocycle: {
+                          name: "Base Aérobie 20h",
+                          durationWeeks: 6,
+                          distributionModel: "polarized",
+                          targetWeeklyHours: 20,
+                          focusNote: "Volume Z1 + rappels SV2",
+                        },
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      },
+    });
+
+    assert.equal(parsedGemini.source, "gemini");
+    assert.equal(parsedGemini.modelUsed, "gemini-3.5-flash");
+    assert.equal(parsedGemini.switchedFrom, "gemini-4-hydrogen");
+    assert.equal(parsedGemini.goals.length, 2);
+    assert.equal(parsedGemini.goals[0].targetDate, "2027-07-18");
+    assert.equal(parsedGemini.goals[1].metrics.targetValue, 370);
+    assert.equal(parsedGemini.suggestedMesocycle.durationWeeks, 6);
+
+    const offlineParsed = parseGoalsDeterministicFallback(
+      "Cyclosportive le 20 juin 2027, atteindre 4.8 W/kg, FTP 340W et tenir 18h/sem avec kBox",
+      { todayIso: "2026-11-27" }
+    );
+    assert.equal(offlineParsed.source, "deterministic");
+    assert.equal(offlineParsed.modelUsed, null);
+    assert.ok(offlineParsed.goals.some((g) => g.targetDate === "2027-06-20"));
+    assert.ok(offlineParsed.goals.some((g) => g.metrics?.targetValue === 4.8));
+    assert.ok(offlineParsed.goals.some((g) => g.metrics?.targetValue === 340));
+    assert.ok(offlineParsed.goals.some((g) => g.metrics?.targetWeeklyHours === 18));
+    assert.equal(offlineParsed.suggestedMesocycle.targetWeeklyHours, 18);
+
+    const noFalseWattParsed = parseGoalsDeterministicFallback(
+      "Objectif 4.4 W/kg a SV2 et garder 25h/semaine",
+      { todayIso: "2026-11-27" }
+    );
+    assert.ok(
+      noFalseWattParsed.goals.some(
+        (g) => g.metrics?.metric === "wPerKg" && g.metrics?.targetValue === 4.4
+      )
+    );
+    assert.ok(
+      noFalseWattParsed.goals.some((g) => g.metrics?.targetWeeklyHours === 25)
+    );
+    assert.equal(
+      noFalseWattParsed.goals.some((g) => g.metrics?.metric === "sv2W"),
+      false
+    );
   });
 });

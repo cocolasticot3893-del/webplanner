@@ -453,3 +453,197 @@ describe("geminiCoach.js — surcouche IA optionnelle et repli déterministe", (
     assert.equal(sampleDraft.summary.totalTss, 350);
   });
 });
+
+describe("Lot B — Profil 25h/semaine, Ancrage Empreinte Réelle et Longues Séances Clés", () => {
+  const footprint25h = {
+    weeklyHoursAvg: 25,
+    weeklyMinutesAvg: 1500,
+    weeklyTssAvg: 1150,
+    typicalLongSessionMin: 280,
+    typicalMidweekSessionMin: 180,
+    byDayOfWeek: {
+      mon: { typicalDurationMin: 180 },
+      tue: { typicalDurationMin: 180 },
+      wed: { typicalDurationMin: 210 },
+      thu: { typicalDurationMin: 180 },
+      fri: { typicalDurationMin: 120 },
+      sat: { typicalDurationMin: 300 },
+      sun: { typicalDurationMin: 270 },
+    },
+  };
+
+  it("workoutBuilder.js compile des séances clés longues (150–210m) sans gonfler la zone rouge et calcule les glucides jusqu'à 360m", () => {
+    const profile = { ftpW: 360, sv1W: 265, sv2W: 345 };
+
+    const longThresh = buildWorkoutFromArchetype("THRESHOLD_SV2", {
+      durationMin: 180,
+      athleteProfile: profile,
+    });
+    assert.equal(longThresh.durationMin, 180);
+    assert.ok(longThresh.description.includes("3x") || longThresh.description.includes("15m"));
+    assert.ok(longThresh.description.includes("Endurance SV1 pre-seuil"));
+    assert.ok(longThresh.description.includes("Endurance durabilite SV1 post-seuil"));
+    assert.ok(longThresh.estimatedIf < 0.80, `IF pondéré attendu < 0.80, reçu ${longThresh.estimatedIf}`);
+
+    const longVo2 = buildWorkoutFromArchetype("VO2MAX_TABATA", {
+      durationMin: 150,
+      mode: "30_15",
+      athleteProfile: profile,
+    });
+    assert.equal(longVo2.durationMin, 150);
+    assert.ok(longVo2.description.includes("Endurance SV1 pre-VO2"));
+    assert.ok(longVo2.description.includes("Endurance durabilite SV1 post-VO2"));
+    // Toujours 2x8x 30/15 seulement (8 min effectives > SV2)
+    assert.equal((longVo2.description.match(/Main set 8x/g) ?? []).length, 2);
+    assert.ok(longVo2.estimatedIf < 0.78, `IF pondéré VO2+SV1 attendu < 0.78, reçu ${longVo2.estimatedIf}`);
+
+    const longSst = buildWorkoutFromArchetype("TEMPO_SST", {
+      durationMin: 180,
+      athleteProfile: profile,
+    });
+    assert.equal(longSst.durationMin, 180);
+    assert.ok(longSst.description.includes("Endurance durabilite SV1 post-bloc"));
+    assert.ok(longSst.estimatedIf < 0.78);
+
+    const megaLong = buildWorkoutFromArchetype("LONG_RIDE_FUELING", {
+      durationMin: 360,
+      carbsGPerH: 85,
+      sugarRatio: "1:0.8",
+      athleteProfile: profile,
+    });
+    assert.equal(megaLong.durationMin, 360);
+    assert.equal(megaLong.nutritionProtocol.totalCarbsG, 510);
+    assert.ok(megaLong.description.includes("510 g glucides totaux"));
+  });
+
+  it("computeHorizonTrajectory ancre sur 25h/sem et calcule evolutionDelta pour physio, volume et affûtage", () => {
+    // 1. Développement physio SV2 : volume réel conservé (~95-105 %)
+    const trajPhysio = computeHorizonTrajectory({
+      currentCtl: 95,
+      currentAtl: 92,
+      nowIso: "2026-11-26T08:00:00Z",
+      athleteProfile: { age: 32, ftpW: 360, sv1W: 265, sv2W: 345 },
+      athleteFootprint: footprint25h,
+      goals: [
+        { id: "g_sv2", title: "Progression SV2", category: "physio", priority: "A", metrics: { metric: "sv2W", targetValue: 365 } },
+      ],
+    });
+    assert.equal(trajPhysio.evolutionDelta.baselineHours, 25);
+    assert.equal(trajPhysio.evolutionDelta.objectiveFocus, "PHYSIO_SV1_SV2_FTP");
+    assert.ok(
+      trajPhysio.evolutionDelta.targetHours >= 23.7 && trajPhysio.evolutionDelta.targetHours <= 26.3,
+      `Volume physio attendu ~25h, reçu ${trajPhysio.evolutionDelta.targetHours}h`
+    );
+
+    // 2. Objectif Volume explicite (29h/sem) : convergence progressive max +10 %/sem
+    const trajVol = computeHorizonTrajectory({
+      currentCtl: 95,
+      currentAtl: 92,
+      nowIso: "2026-11-26T08:00:00Z",
+      athleteProfile: { age: 32, ftpW: 360 },
+      athleteFootprint: footprint25h,
+      goals: [
+        { id: "g_vol", title: "Cap 29h/sem", category: "volume", priority: "A", metrics: { targetWeeklyHours: 29 } },
+      ],
+    });
+    assert.equal(trajVol.evolutionDelta.objectiveFocus, "VOLUME");
+    assert.ok(trajVol.evolutionDelta.targetHours > 25 && trajVol.evolutionDelta.targetHours <= 27.5);
+    assert.ok(trajVol.weeks[1].durationMinTarget > trajVol.weeks[0].durationMinTarget);
+
+    // 3. Affûtage pré-événement A à J+10 depuis 25h/sem
+    const trajTaper = computeHorizonTrajectory({
+      currentCtl: 95,
+      currentAtl: 92,
+      nowIso: "2026-11-26T08:00:00Z",
+      athleteProfile: { age: 32, ftpW: 360 },
+      athleteFootprint: footprint25h,
+      goals: [
+        { id: "g_ev", title: "Course A", category: "event", priority: "A", targetDate: "2026-12-06", metrics: { targetCtl: 100 } },
+      ],
+    });
+    assert.equal(trajTaper.evolutionDelta.objectiveFocus, "EVENT_A_B_TAPER");
+    assert.ok(trajTaper.currentWeek.inTaper);
+    assert.ok(trajTaper.evolutionDelta.targetHours < 25);
+    assert.ok(trajTaper.evolutionDelta.deltaPct < 0);
+  });
+
+  it("generateWeeklyDraft Profil 25h/semaine génère >= 22h, sortie longue >= 240m, clés >= 120m, evolutionNote et baselineComparison", () => {
+    const traj = computeHorizonTrajectory({
+      currentCtl: 95,
+      currentAtl: 92,
+      nowIso: "2026-11-26T08:00:00Z",
+      athleteProfile: { age: 32, ftpW: 360, sv1W: 265, sv2W: 345 },
+      athleteFootprint: footprint25h,
+      goals: [
+        { id: "g_sv2", title: "Progression SV2", category: "physio", priority: "A", metrics: { metric: "sv2W", targetValue: 365 } },
+      ],
+    });
+
+    const avail25h = {
+      id: "tpl_25h",
+      days: {
+        mon: { availableMinutes: 210, allowedSports: ["Ride", "WeightTraining"], equipment: { ht: true, kbox: true, outdoor: true } },
+        tue: { availableMinutes: 210, allowedSports: ["Ride"], equipment: { ht: true, kbox: false, outdoor: true } },
+        wed: { availableMinutes: 240, allowedSports: ["Ride", "WeightTraining"], equipment: { ht: true, kbox: true, outdoor: true } },
+        thu: { availableMinutes: 210, allowedSports: ["Ride"], equipment: { ht: true, kbox: false, outdoor: true } },
+        fri: { availableMinutes: 150, allowedSports: ["Ride"], equipment: { ht: true, kbox: false, outdoor: true } },
+        sat: { availableMinutes: 300, allowedSports: ["Ride"], equipment: { ht: true, kbox: false, outdoor: true } },
+        sun: { availableMinutes: 300, allowedSports: ["Ride"], equipment: { ht: true, kbox: false, outdoor: true } },
+      },
+    };
+
+    const draft = generateWeeklyDraft({
+      weekIso: "2026-W49",
+      trajectoryContext: traj,
+      availabilityTemplate: avail25h,
+      readinessResult: {
+        tier: "GREEN_NOMINAL",
+        effectiveDecision: "GREEN_NOMINAL",
+        volumeMultiplier: 1.0,
+        maxAllowedIntensityTier: 3,
+        gates: {},
+      },
+      athleteProfile: { ftpW: 360, sv1W: 265, sv2W: 345 },
+      athleteFootprint: footprint25h,
+    });
+
+    const plannedHours = draft.summary.totalMinutes / 60;
+    assert.ok(plannedHours >= 22, `Volume planifié attendu >= 22h, reçu ${plannedHours.toFixed(1)}h`);
+
+    const workouts = draft.sessions.filter((s) => s.category === "WORKOUT");
+    const longRide = workouts.find((s) => s.archetypeId === "LONG_RIDE_FUELING");
+    assert.ok(longRide, "Une sortie longue LONG_RIDE_FUELING doit être présente");
+    assert.ok(longRide.durationMin >= 240, `Sortie longue attendue >= 240 min, reçu ${longRide.durationMin}`);
+
+    const keySessions = workouts.filter((s) => (s.intensityTier ?? 0) >= 2);
+    assert.ok(keySessions.length >= 2, "Au moins 2 séances clés attendues");
+    for (const ks of keySessions) {
+      assert.ok(ks.durationMin >= 120, `Séance clé attendue >= 120 min, reçu ${ks.durationMin}`);
+      if (ks.archetypeId === "VO2MAX_TABATA") {
+        // Temps en zone rouge > SV2 reste strictement borné (2x 8x 30s)
+        assert.equal((ks.description.match(/Main set 8x/g) ?? []).length, 2);
+      }
+    }
+
+    // Pas de micro-sortie d'endurance de 45-50 min quand l'athlète roule 2h-3h30
+    const z1Rides = workouts.filter((s) => s.archetypeId === "ENDURANCE_SV1");
+    assert.ok(z1Rides.length > 0);
+    for (const r of z1Rides) {
+      assert.ok(r.durationMin >= 110, `Endurance SV1 ne doit pas être fragmentée (${r.durationMin} min)`);
+    }
+
+    // Chaque séance générée possède evolutionNote
+    for (const s of draft.sessions) {
+      assert.ok(typeof s.evolutionNote === "string" && s.evolutionNote.length > 10, `evolutionNote manquante sur ${s.name}`);
+    }
+
+    // baselineComparison présent et cohérent
+    const bc = draft.summary.baselineComparison;
+    assert.ok(bc && typeof bc === "object");
+    assert.equal(bc.baselineHours, 25);
+    assert.ok(bc.plannedHours >= 22);
+    assert.equal(bc.baselineTss, 1150);
+    assert.ok(Number.isFinite(bc.deltaHours) && Number.isFinite(bc.deltaTss));
+    assert.ok(typeof bc.objectiveSummary === "string" && bc.objectiveSummary.length > 10);
+  });
+});

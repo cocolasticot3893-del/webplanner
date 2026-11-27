@@ -7,7 +7,11 @@
  */
 
 import { DEFAULT_SISTER_APP_URLS } from "./plannerVault.js";
-import { buildWorkoutFromArchetype, estimateTss } from "./workoutBuilder.js";
+import {
+  buildWorkoutFromArchetype,
+  estimateTss,
+  formatIcuDuration,
+} from "./workoutBuilder.js";
 
 export const EWMA_GAMMA_CTL = 41 / 42;
 export const EWMA_GAMMA_ATL = 6 / 7;
@@ -754,6 +758,146 @@ function checkWeeklySafetyProjection(ctl0, atl0, weeklyTss) {
 }
 
 /**
+ * Normalise l'empreinte hebdomadaire réelle de l'athlète (`athleteFootprint`)
+ * avec repli optionnel sur `horizonSnapshot`.
+ */
+function normalizeAthleteFootprint(athleteFootprint, horizonSnapshot = null) {
+  const fp =
+    athleteFootprint && typeof athleteFootprint === "object" ? athleteFootprint : null;
+  const loadEnv =
+    horizonSnapshot?.longTermLoadEnvelope ?? horizonSnapshot?.loadEnvelope ?? null;
+  const weeklyVol = horizonSnapshot?.weeklyVolume ?? null;
+
+  const rawMins = finiteOrNull(fp?.weeklyMinutesAvg);
+  const rawHours =
+    finiteOrNull(fp?.weeklyHoursAvg) ??
+    (rawMins !== null && rawMins > 0 ? rawMins / 60 : null) ??
+    finiteOrNull(weeklyVol?.avgWeeklyHours) ??
+    finiteOrNull(loadEnv?.weeklyHoursAvg90d);
+
+  const rawTss =
+    finiteOrNull(fp?.weeklyTssAvg) ??
+    finiteOrNull(weeklyVol?.avgWeeklyLoad) ??
+    finiteOrNull(loadEnv?.weeklyTssAvg90d);
+
+  const weeklyHoursAvg =
+    rawHours !== null && rawHours > 0 ? clip(rawHours, 1, 45) : null;
+  const weeklyMinutesAvg =
+    weeklyHoursAvg !== null ? Math.round(weeklyHoursAvg * 60) : null;
+  const weeklyTssAvg =
+    rawTss !== null && rawTss > 0
+      ? clip(Math.round(rawTss), 50, 3500)
+      : weeklyHoursAvg !== null
+        ? Math.round(weeklyHoursAvg * 100 * 0.68 * 0.68)
+        : null;
+
+  const rawLong = finiteOrNull(fp?.typicalLongSessionMin);
+  const typicalLongSessionMin =
+    rawLong !== null && rawLong > 0 ? clip(Math.round(rawLong), 60, 480) : null;
+
+  const rawMid = finiteOrNull(fp?.typicalMidweekSessionMin);
+  const typicalMidweekSessionMin =
+    rawMid !== null && rawMid > 0 ? clip(Math.round(rawMid), 30, 300) : null;
+
+  const byDayOfWeek =
+    fp?.byDayOfWeek && typeof fp.byDayOfWeek === "object" ? fp.byDayOfWeek : null;
+
+  return {
+    hasExplicitFootprint:
+      fp !== null && (weeklyHoursAvg !== null || weeklyTssAvg !== null),
+    hasSnapshotVolume: weeklyHoursAvg !== null || weeklyTssAvg !== null,
+    weeklyHoursAvg,
+    weeklyMinutesAvg,
+    weeklyTssAvg,
+    typicalLongSessionMin,
+    typicalMidweekSessionMin,
+    byDayOfWeek,
+  };
+}
+
+/**
+ * Résout la durée habituelle (min) d'un jour de la semaine depuis l'empreinte réelle.
+ */
+function resolveDayTypicalMin(footprint, dayIndex) {
+  if (!footprint || typeof footprint !== "object") return null;
+  const byDay = footprint.byDayOfWeek;
+  if (byDay && typeof byDay === "object") {
+    const dayKey = DAY_KEYS[dayIndex];
+    const entry = Array.isArray(byDay)
+      ? byDay[dayIndex]
+      : (byDay[dayKey] ?? byDay[String(dayIndex)]);
+    if (typeof entry === "number" && Number.isFinite(entry) && entry > 0) {
+      return clip(Math.round(entry), 20, 600);
+    }
+    if (entry && typeof entry === "object") {
+      const val =
+        finiteOrNull(entry.typicalDurationMin) ??
+        finiteOrNull(entry.avgDurationMin) ??
+        finiteOrNull(entry.durationMin) ??
+        finiteOrNull(entry.avgMinutes) ??
+        finiteOrNull(entry.typicalMinutes);
+      if (val !== null && val > 0) {
+        return clip(Math.round(val), 20, 600);
+      }
+    }
+  }
+  const isWeekend = dayIndex === 5 || dayIndex === 6;
+  const fallback = isWeekend
+    ? finiteOrNull(footprint.typicalLongSessionMin)
+    : finiteOrNull(footprint.typicalMidweekSessionMin);
+  return fallback !== null && fallback > 0 ? clip(Math.round(fallback), 20, 600) : null;
+}
+
+/**
+ * Construit un libellé court reliant la séance générée à l'existant et à l'objectif.
+ */
+function buildSessionEvolutionNote({
+  slotType,
+  compiledName,
+  durationMin,
+  dayTypicalMin,
+  footprint,
+  trajectoryContext,
+}) {
+  const baseLabel =
+    dayTypicalMin !== null
+      ? `Base habituelle ${formatIcuDuration(dayTypicalMin)}`
+      : footprint?.weeklyHoursAvg
+        ? `Base ${Math.round(footprint.weeklyHoursAvg * 10) / 10}h/sem`
+        : "Calibrage trajectoire";
+
+  const physioGaps = Array.isArray(trajectoryContext?.goalGaps)
+    ? trajectoryContext.goalGaps.filter((g) => g.category === "physio")
+    : [];
+  const physioLabel = physioGaps.length
+    ? physioGaps
+        .map((g) =>
+          g.metric === "sv2W"
+            ? "SV2"
+            : g.metric === "sv1W"
+              ? "SV1"
+              : g.metric === "ftpW"
+                ? "FTP"
+                : g.metric
+        )
+        .join("/")
+    : "SV2/FTP";
+
+  if (slotType === "LONG_Z1") {
+    return `${baseLabel} · Sortie longue ${formatIcuDuration(durationMin)} (durabilité & oxydation lipidique)`;
+  }
+  if (slotType === "KEY_Z2" || slotType === "KEY_Z3") {
+    const blockMatch = String(compiledName ?? "").match(/\b(\d+x\d+m|30\/15|Tabata)\b/i);
+    const blockTxt = blockMatch ? blockMatch[1] : slotType === "KEY_Z3" ? "VO2max" : "Seuil/SST";
+    return `${baseLabel} · Évolution ${physioLabel} : +${blockTxt} intégré sur socle SV1 (${formatIcuDuration(durationMin)})`;
+  }
+  if (slotType === "KBOX_STRENGTH") {
+    return `${baseLabel} · Force excentrique flywheel & résilience musculo-tendineuse`;
+  }
+  return `${baseLabel} · Consolidation aérobie SV1 (${formatIcuDuration(durationMin)})`;
+}
+
+/**
  * Calcule la trajectoire Macro -> Méso -> Micro et les écarts aux objectifs.
  */
 export function computeHorizonTrajectory({
@@ -763,6 +907,7 @@ export function computeHorizonTrajectory({
   mesocycles = [],
   athleteProfile = {},
   horizonSnapshot = null,
+  athleteFootprint = null,
   nowIso,
 } = {}) {
   const safeNow = nowIso ? new Date(nowIso) : new Date();
@@ -781,6 +926,8 @@ export function computeHorizonTrajectory({
     horizonSnapshot?.biomarkers60d ??
     horizonSnapshot?.baselines60d ??
     null;
+
+  const normFp = normalizeAthleteFootprint(athleteFootprint, horizonSnapshot);
 
   const ctl0 = Math.max(
     0,
@@ -806,6 +953,12 @@ export function computeHorizonTrajectory({
     (g) => g && g.status !== "archived" && g.status !== "completed"
   );
 
+  const prioRank = { A: 0, B: 1, C: 2 };
+  const sortedByPrio = (list) =>
+    [...list].sort(
+      (a, b) => (prioRank[a?.priority] ?? 9) - (prioRank[b?.priority] ?? 9)
+    );
+
   // Trouver le prochain événement A ou B daté et valide
   const datedEvents = activeGoals
     .filter(
@@ -822,6 +975,22 @@ export function computeHorizonTrajectory({
     datedEvents.find((g) => g.priority === "B") ??
     datedEvents[0] ??
     null;
+
+  const volumeGoals = sortedByPrio(
+    activeGoals.filter(
+      (g) =>
+        g.category === "volume" &&
+        finiteOrNull(g.metrics?.targetWeeklyHours) !== null &&
+        finiteOrNull(g.metrics?.targetWeeklyHours) > 0
+    )
+  );
+  const primaryVolumeGoal = volumeGoals[0] ?? null;
+  const targetVolumeHours = primaryVolumeGoal
+    ? clip(finiteOrNull(primaryVolumeGoal.metrics.targetWeeklyHours), 1, 45)
+    : null;
+  const physioGoals = sortedByPrio(
+    activeGoals.filter((g) => g.category === "physio")
+  );
 
   const rawWeeks = primaryEvent
     ? Math.ceil(
@@ -841,10 +1010,35 @@ export function computeHorizonTrajectory({
     mesocycles?.[0] ??
     null;
 
+  const anchoredBaselineHours = normFp.weeklyHoursAvg;
+  const anchoredBaselineTss = normFp.weeklyTssAvg;
+  const useFootprintAnchor =
+    normFp.hasSnapshotVolume &&
+    anchoredBaselineHours !== null &&
+    anchoredBaselineTss !== null;
+
   let simCtl = ctl0;
   let simAtl = atl0;
-  let peakBlockTss = 7 * ctl0;
+  let simHours = anchoredBaselineHours ?? 0;
+  let peakBlockTss = useFootprintAnchor
+    ? Math.max(anchoredBaselineTss, 7 * ctl0)
+    : 7 * ctl0;
+  let peakBlockHours = anchoredBaselineHours ?? 0;
   const weeks = [];
+
+  const volumeDeltaRatio =
+    useFootprintAnchor && targetVolumeHours !== null
+      ? Math.abs(targetVolumeHours - anchoredBaselineHours) /
+        Math.max(1, anchoredBaselineHours)
+      : 0;
+  const isExplicitVolumeFocus =
+    useFootprintAnchor &&
+    targetVolumeHours !== null &&
+    volumeDeltaRatio > 0.05 &&
+    (!primaryEvent ||
+      (prioRank[primaryVolumeGoal?.priority] ?? 9) <=
+        (prioRank[primaryEvent?.priority] ?? 9) ||
+      targetVolumeHours > anchoredBaselineHours);
 
   for (let w = 0; w < horizonWeeks; w++) {
     const weekStart = new Date(baseDate.getTime() + w * 7 * 86400000);
@@ -879,18 +1073,37 @@ export function computeHorizonTrajectory({
     let modelType = activeMeso?.distributionModel?.toUpperCase?.() || "POLARIZED";
     let plannedRamp = Math.min(4.0, getMaxSafeRampRate(simCtl));
     let weeklyTss;
+    let durationMinTarget;
 
     if (inTaper) {
       phase = "TAPER";
       ifTarget = 0.76;
       const uMid = Math.max(0, taperDays - Math.max(1, daysToEvent ?? 3));
       const factor = computeTaperVolumeFactor(uMid, taperDays);
-      weeklyTss = Math.max(120, Math.round(peakBlockTss * factor));
+      if (useFootprintAnchor) {
+        const taperBaseTss = Math.max(anchoredBaselineTss, peakBlockTss);
+        const taperBaseHours = Math.max(anchoredBaselineHours, peakBlockHours);
+        weeklyTss = Math.max(120, Math.round(taperBaseTss * factor));
+        durationMinTarget = Math.max(90, Math.round(taperBaseHours * 60 * factor));
+      } else {
+        weeklyTss = Math.max(120, Math.round(peakBlockTss * factor));
+        durationMinTarget = Math.round(
+          (weeklyTss / (100 * ifTarget * ifTarget)) * 60
+        );
+      }
     } else if (isDeload) {
       phase = "DELOAD";
       ifTarget = 0.64;
       modelType = "HEALTH";
-      weeklyTss = Math.max(120, Math.round(peakBlockTss * 0.65));
+      if (useFootprintAnchor) {
+        weeklyTss = Math.max(120, Math.round(peakBlockTss * 0.65));
+        durationMinTarget = Math.max(90, Math.round(peakBlockHours * 60 * 0.65));
+      } else {
+        weeklyTss = Math.max(120, Math.round(peakBlockTss * 0.65));
+        durationMinTarget = Math.round(
+          (weeklyTss / (100 * ifTarget * ifTarget)) * 60
+        );
+      }
     } else {
       if (daysToEvent !== null && daysToEvent <= 28) {
         phase = "SPECIFIC";
@@ -901,27 +1114,66 @@ export function computeHorizonTrajectory({
         ifTarget = 0.72;
       }
 
-      const maxSafe = getMaxSafeRampRate(simCtl);
-      let candidateRamp = Math.min(plannedRamp, maxSafe);
-      let candidateTss = computeWeeklyTssForRampRate(simCtl, candidateRamp);
-      let proj = checkWeeklySafetyProjection(simCtl, simAtl, candidateTss);
+      if (useFootprintAnchor) {
+        let nextHours;
+        if (isExplicitVolumeFocus && phase !== "SPECIFIC") {
+          nextHours =
+            targetVolumeHours >= simHours
+              ? Math.min(targetVolumeHours, simHours * 1.10)
+              : Math.max(targetVolumeHours, simHours * 0.90);
+        } else if (phase === "SPECIFIC") {
+          nextHours = anchoredBaselineHours * 0.95;
+        } else if (phase === "BUILD" || physioGoals.length > 0) {
+          nextHours = Math.min(
+            anchoredBaselineHours * 1.03,
+            Math.max(anchoredBaselineHours, simHours * 1.02)
+          );
+        } else {
+          nextHours = anchoredBaselineHours;
+        }
+        nextHours = clip(nextHours, 1, 45);
+        simHours = nextHours;
 
-      while (!proj.safe && candidateRamp > -2.0) {
-        candidateRamp -= 0.5;
-        candidateTss = computeWeeklyTssForRampRate(simCtl, candidateRamp);
-        proj = checkWeeklySafetyProjection(simCtl, simAtl, candidateTss);
+        const intensityAdj =
+          phase === "SPECIFIC"
+            ? 1.05
+            : phase === "BUILD" || physioGoals.length > 0
+              ? 1.03
+              : 1.0;
+        const rawAnchoredTss = Math.round(
+          anchoredBaselineTss *
+            (nextHours / Math.max(1, anchoredBaselineHours)) *
+            intensityAdj
+        );
+        const maxRampedTss = Math.round(peakBlockTss * 1.10);
+        weeklyTss = Math.max(120, Math.min(rawAnchoredTss, maxRampedTss));
+        peakBlockHours = Math.max(peakBlockHours, simHours);
+        peakBlockTss = Math.max(peakBlockTss, weeklyTss);
+        durationMinTarget = Math.max(60, Math.round(simHours * 60));
+      } else {
+        const maxSafe = getMaxSafeRampRate(simCtl);
+        let candidateRamp = Math.min(plannedRamp, maxSafe);
+        let candidateTss = computeWeeklyTssForRampRate(simCtl, candidateRamp);
+        let proj = checkWeeklySafetyProjection(simCtl, simAtl, candidateTss);
+
+        while (!proj.safe && candidateRamp > -2.0) {
+          candidateRamp -= 0.5;
+          candidateTss = computeWeeklyTssForRampRate(simCtl, candidateRamp);
+          proj = checkWeeklySafetyProjection(simCtl, simAtl, candidateTss);
+        }
+        plannedRamp = candidateRamp;
+        weeklyTss = Math.max(120, Math.round(candidateTss));
+        peakBlockTss = Math.max(peakBlockTss, weeklyTss);
+        durationMinTarget = Math.round(
+          (weeklyTss / (100 * ifTarget * ifTarget)) * 60
+        );
       }
-      plannedRamp = candidateRamp;
-      weeklyTss = Math.max(120, Math.round(candidateTss));
-      peakBlockTss = Math.max(peakBlockTss, weeklyTss);
     }
 
     const projFinal = checkWeeklySafetyProjection(simCtl, simAtl, weeklyTss);
+    plannedRamp = Math.round((projFinal.ctlEnd - simCtl) * 10) / 10;
     simCtl = Math.round(projFinal.ctlEnd * 10) / 10;
     simAtl = Math.round(projFinal.atlEnd * 10) / 10;
-    const durationMinTarget = Math.round(
-      (weeklyTss / (100 * ifTarget * ifTarget)) * 60
-    );
 
     weeks.push({
       weekIndex: w,
@@ -931,7 +1183,7 @@ export function computeHorizonTrajectory({
       isDeload,
       inTaper,
       modelType,
-      targetRampRate: Math.round(plannedRamp * 10) / 10,
+      targetRampRate: plannedRamp,
       tssTarget: weeklyTss,
       durationMinTarget,
       projectedCtlEnd: simCtl,
@@ -976,6 +1228,7 @@ export function computeHorizonTrajectory({
       };
     }
     const currentHours =
+      finiteOrNull(normFp.weeklyHoursAvg) ??
       finiteOrNull(horizonSnapshot?.weeklyVolume?.avgWeeklyHours) ??
       finiteOrNull(loadEnv?.weeklyHoursAvg90d) ??
       0;
@@ -992,6 +1245,51 @@ export function computeHorizonTrajectory({
     };
   });
 
+  const w0 = weeks[0];
+  const baselineHours =
+    normFp.weeklyHoursAvg !== null
+      ? Math.round(normFp.weeklyHoursAvg * 10) / 10
+      : Math.round((w0.durationMinTarget / 60) * 10) / 10;
+  const baselineTss =
+    normFp.weeklyTssAvg !== null ? normFp.weeklyTssAvg : w0.tssTarget;
+  const targetHours = Math.round((w0.durationMinTarget / 60) * 10) / 10;
+  const targetTss = w0.tssTarget;
+  const deltaHours = Math.round((targetHours - baselineHours) * 10) / 10;
+  const deltaPct =
+    baselineHours > 0
+      ? Math.round(((targetHours - baselineHours) / baselineHours) * 1000) / 10
+      : 0;
+
+  let objectiveFocus = "MAINTENANCE";
+  let rationale = `Maintien du socle réel (${baselineHours}h/sem, ${baselineTss} TSS).`;
+  if (w0.inTaper) {
+    objectiveFocus = "EVENT_A_B_TAPER";
+    rationale = `Affûtage pré-événement ${primaryEvent?.priority ?? "A/B"} : réduction exponentielle depuis ${baselineHours}h/sem (${deltaPct >= 0 ? "+" : ""}${deltaPct} %).`;
+  } else if (isExplicitVolumeFocus) {
+    objectiveFocus = "VOLUME";
+    rationale = `Objectif volume ${targetVolumeHours}h/sem : rampe sécurisée max +10 %/sem depuis ${baselineHours}h/sem (cible S1 : ${targetHours}h).`;
+  } else if (physioGoals.length > 0) {
+    objectiveFocus = "PHYSIO_SV1_SV2_FTP";
+    const metricsTxt = physioGoals
+      .map((g) => g.metrics?.metric ?? "FTP")
+      .join("/");
+    rationale = `Développement physio (${metricsTxt}) : volume réel conservé (${targetHours}h/sem, ${deltaPct >= 0 ? "+" : ""}${deltaPct} %) et spécificité injectée dans les séances clés.`;
+  } else if (primaryEvent) {
+    objectiveFocus = "EVENT_BUILD";
+    rationale = `Préparation ${primaryEvent.title ?? "événement"} : volume ancré sur ${baselineHours}h/sem (cible S1 : ${targetHours}h, ${targetTss} TSS).`;
+  }
+
+  const evolutionDelta = {
+    baselineHours,
+    targetHours,
+    deltaHours,
+    deltaPct,
+    baselineTss,
+    targetTss,
+    objectiveFocus,
+    rationale,
+  };
+
   return {
     cyclePattern: cycleLength === 3 ? "2:1" : "3:1",
     currentCtl: Math.round(ctl0 * 10) / 10,
@@ -1000,6 +1298,11 @@ export function computeHorizonTrajectory({
     estimatedFtpW: finiteOrNull(
       powerCurve?.estimatedFtpW ?? horizonSnapshot?.profile?.ftpW
     ),
+    baselineWeeklyHours: baselineHours,
+    baselineWeeklyTss: baselineTss,
+    athleteFootprint: normFp.hasExplicitFootprint ? athleteFootprint : null,
+    objectiveFocus,
+    evolutionDelta,
     primaryEvent,
     currentWeek: weeks[0],
     weeks,
@@ -1033,7 +1336,18 @@ export function resolveIsoWeekDates(weekIso) {
  * Solveur déterministe glouton sous contraintes (`QUANT_MODEL.md` §3.4).
  */
 export function allocateWeeklyPlan(input) {
-  const { targets = {}, days = [], lockedEvents = [], priorContext = {} } = input ?? {};
+  const {
+    targets = {},
+    days = [],
+    lockedEvents = [],
+    priorContext = {},
+    athleteFootprint = null,
+  } = input ?? {};
+  const normFp =
+    athleteFootprint && typeof athleteFootprint === "object"
+      ? normalizeAthleteFootprint(athleteFootprint)
+      : null;
+  const hasFp = Boolean(normFp && normFp.hasExplicitFootprint);
   const minRestDays = clip(Math.round(finiteOrNull(targets.minRestDays) ?? 1), 0, 7);
   const zoneMode = targets.zoneMode ?? "TIZ";
   const rawRatio = Array.isArray(targets.zoneRatio) && targets.zoneRatio.length === 3
@@ -1125,10 +1439,12 @@ export function allocateWeeklyPlan(input) {
       const sp = pickEnduranceSport(ds);
       if (!sp || ds.remMinutes < 75) continue;
       const isWeekend = ds.dayIndex === 5 || ds.dayIndex === 6 ? 1 : 0;
+      const dayTyp = resolveDayTypicalMin(normFp, ds.dayIndex);
       const score =
         ds.remMinutes +
         45 * isWeekend +
-        5 * (ds.dayIndex === 6 ? 1 : 0) -
+        5 * (ds.dayIndex === 6 ? 1 : 0) +
+        (dayTyp !== null ? 0.25 * dayTyp : 0) -
         0.5 * ds.cogLoad;
       if (score > bestScore) {
         bestScore = score;
@@ -1137,12 +1453,17 @@ export function allocateWeeklyPlan(input) {
     }
     if (bestDay) {
       const { ds, sp } = bestDay;
-      const dur = Math.round(
-        Math.min(
-          ds.remMinutes,
-          Math.max(75, Math.min(210, 0.32 * safeDurTarget))
-        )
+      const fpLongMin =
+        normFp?.typicalLongSessionMin ??
+        (normFp?.weeklyHoursAvg && normFp.weeklyHoursAvg >= 15
+          ? Math.round(normFp.weeklyHoursAvg * 11)
+          : null);
+      const longCap = Math.max(210, Math.round((fpLongMin ?? 180) * 1.1));
+      const rawLongTarget = Math.max(
+        90,
+        Math.min(longCap, Math.round(0.32 * safeDurTarget))
       );
+      const dur = Math.round(Math.min(ds.remMinutes, rawLongTarget));
       const tss = Math.round((dur / 60) * 100 * 0.66 * 0.66);
       ds.events.push({
         type: "LONG_Z1",
@@ -1208,6 +1529,39 @@ export function allocateWeeklyPlan(input) {
     return validHours.length;
   };
 
+  const resolveKeyPlan = (tpl, ds) => {
+    const dayTyp = resolveDayTypicalMin(normFp, ds.dayIndex);
+    const midweekTyp = normFp?.typicalMidweekSessionMin ?? null;
+    const impliedMidweek =
+      normFp?.weeklyHoursAvg && normFp.weeklyHoursAvg >= 12
+        ? clip(
+            Math.round((safeDurTarget * 0.65) / Math.max(3, approxSessions - 1)),
+            75,
+            210
+          )
+        : null;
+    const targetDur = hasFp
+      ? (dayTyp ?? midweekTyp ?? impliedMidweek ?? tpl.durNom)
+      : tpl.durNom;
+    const dur = Math.min(
+      ds.remMinutes,
+      Math.max(
+        Math.min(tpl.durNom, ds.remMinutes),
+        clip(Math.round(targetDur), tpl.durNom, 240)
+      )
+    );
+    const coreDur = Math.min(dur, tpl.durNom);
+    const extraSv1 = Math.max(0, dur - coreDur);
+    const effectiveIf =
+      dur > 0
+        ? Math.sqrt(
+            (coreDur * tpl.ifVal * tpl.ifVal + extraSv1 * 0.66 * 0.66) / dur
+          )
+        : tpl.ifVal;
+    const tss = Math.round((dur / 60) * 100 * effectiveIf * effectiveIf);
+    return { dur, tss };
+  };
+
   for (const tpl of keyQueue) {
     if (tssRem < 35) break;
     let bestDay = null;
@@ -1216,8 +1570,7 @@ export function allocateWeeklyPlan(input) {
       const sp = pickEnduranceSport(ds);
       if (!sp || ds.remMinutes < 45) continue;
       const h = absHour(ds.dayIndex, ds.startHour);
-      const durEst = Math.min(tpl.durNom, ds.remMinutes);
-      const tssEst = Math.round((durEst / 60) * 100 * tpl.ifVal * tpl.ifVal);
+      const { dur: durEst, tss: tssEst } = resolveKeyPlan(tpl, ds);
       if (ds.tssUsed + tssEst > dailyTssCap) continue;
       if (keyHours.some((kh) => Math.abs(h - kh) < 48)) continue;
       if (tpl.tier === 3 && kboxHours.some((kb) => Math.abs(h - kb) < 36)) continue;
@@ -1240,13 +1593,11 @@ export function allocateWeeklyPlan(input) {
         kboxShortagePenalty;
       if (score > bestScore) {
         bestScore = score;
-        bestDay = { ds, sp, h };
+        bestDay = { ds, sp, h, dur: durEst, tss: tssEst };
       }
     }
     if (bestDay) {
-      const { ds, sp, h } = bestDay;
-      const dur = Math.min(tpl.durNom, ds.remMinutes);
-      const tss = Math.round((dur / 60) * 100 * tpl.ifVal * tpl.ifVal);
+      const { ds, sp, h, dur, tss } = bestDay;
       ds.events.push({
         type: tpl.type,
         sport: sp,
@@ -1332,7 +1683,8 @@ export function allocateWeeklyPlan(input) {
     restCandidates.slice(0, minRestDays).map((ds) => ds.dayIndex)
   );
 
-  while (tssRem > 15) {
+  const z1RatePerMin = (100 * 0.65 * 0.65) / 60;
+  while (tssRem > 15 || (hasFp && durRem > 45)) {
     let bestDay = null;
     let bestScore = -Infinity;
     for (const ds of dayState) {
@@ -1346,7 +1698,11 @@ export function allocateWeeklyPlan(input) {
         continue;
       }
       if (ds.tssUsed + 22 > dailyTssCap) continue;
-      const score = ds.remMinutes - 0.3 * ds.cogLoad;
+      const dayTyp = resolveDayTypicalMin(normFp, ds.dayIndex);
+      const score =
+        ds.remMinutes +
+        (dayTyp !== null ? 0.4 * dayTyp : 0) -
+        0.3 * ds.cogLoad;
       if (score > bestScore) {
         bestScore = score;
         bestDay = { ds, sp };
@@ -1355,11 +1711,39 @@ export function allocateWeeklyPlan(input) {
     if (!bestDay) break;
     const { ds, sp } = bestDay;
     const maxAllowedTss = Math.max(0, dailyTssCap - ds.tssUsed);
-    const neededMin = Math.round(
-      (Math.min(tssRem, maxAllowedTss) / (100 * 0.65 * 0.65)) * 60
+    const maxMinByTss = Math.floor(maxAllowedTss / z1RatePerMin);
+    const dayTyp = resolveDayTypicalMin(normFp, ds.dayIndex);
+    const z1Cap = hasFp
+      ? Math.max(
+          120,
+          Math.round((dayTyp ?? normFp?.typicalMidweekSessionMin ?? 180) * 1.15),
+          240
+        )
+      : Math.max(90, Math.min(210, Math.round(safeDurTarget * 0.2)));
+
+    const neededByTss =
+      tssRem > 0
+        ? Math.round(Math.min(tssRem, maxAllowedTss) / z1RatePerMin)
+        : 0;
+    const neededByDur = hasFp && durRem > 0 ? Math.round(durRem) : 0;
+    const targetNeed = Math.max(neededByTss, neededByDur);
+    if (targetNeed < 30 || maxMinByTss < 30) break;
+
+    let dur = Math.max(
+      30,
+      Math.min(z1Cap, ds.remMinutes, maxMinByTss, targetNeed)
     );
-    const dur = Math.max(30, Math.min(90, ds.remMinutes, neededMin));
-    const tss = Math.round((dur / 60) * 100 * 0.65 * 0.65);
+    if (
+      hasFp &&
+      dayTyp !== null &&
+      dayTyp >= 90 &&
+      ds.remMinutes >= dayTyp &&
+      maxMinByTss >= dayTyp &&
+      durRem >= dayTyp * 0.8
+    ) {
+      dur = Math.max(dur, Math.min(z1Cap, ds.remMinutes, maxMinByTss, dayTyp));
+    }
+    const tss = Math.round(dur * z1RatePerMin);
     ds.events.push({
       type: "EASY_Z1",
       sport: sp,
@@ -1376,7 +1760,6 @@ export function allocateWeeklyPlan(input) {
   }
 
   if (Math.abs(tssRem) > 10) {
-    const z1RatePerMin = (100 * 0.65 * 0.65) / 60;
     for (const ds of dayState) {
       if (Math.abs(tssRem) <= 5) break;
       const ev = ds.events.find((e) => !e.locked && e.intensityTier === 1);
@@ -1387,6 +1770,7 @@ export function allocateWeeklyPlan(input) {
       );
       const minSubMin = Math.max(0, ev.durationMin - 30);
       const desiredDeltaMin = Math.round(tssRem / z1RatePerMin);
+      if (desiredDeltaMin < 0 && hasFp && durRem >= -15) continue;
       const deltaMin =
         desiredDeltaMin > 0
           ? Math.min(maxAddMin, Math.round(ev.durationMin * 0.25), desiredDeltaMin)
@@ -1493,6 +1877,7 @@ export function generateWeeklyDraft({
   readinessResult = null,
   existingRemoteEvents = [],
   athleteProfile = {},
+  athleteFootprint = null,
   sisterAppUrls = DEFAULT_SISTER_APP_URLS,
   distributionMode = "TIZ",
   modelType = "POLARIZED",
@@ -1502,6 +1887,13 @@ export function generateWeeklyDraft({
   const blockRun = Boolean(readinessResult?.gates?.blockRunAndPlyo);
   const ankleStop = readinessResult?.gates?.ankle === "ANKLE_WBLT_STOP";
   const ankleWarn = readinessResult?.gates?.ankle === "ANKLE_WBLT_WARNING";
+
+  const resolvedFootprint =
+    athleteFootprint ?? trajectoryContext?.athleteFootprint ?? null;
+  const normResolvedFp =
+    resolvedFootprint && typeof resolvedFootprint === "object"
+      ? normalizeAthleteFootprint(resolvedFootprint)
+      : null;
 
   const daysInput = weekDates.map((dateISO, idx) => {
     const dayTpl = availabilityTemplate?.days?.[DAY_KEYS[idx]] ?? {};
@@ -1519,15 +1911,20 @@ export function generateWeeklyDraft({
 
     const availMin = finiteOrNull(dayTpl.availableMinutes);
     const cogExp = finiteOrNull(dayTpl.cognitiveLoadExpected);
+    const fpDayMin = resolveDayTypicalMin(normResolvedFp, idx);
+    const defaultMaxMin =
+      fpDayMin !== null
+        ? Math.max(idx >= 5 ? 150 : 75, Math.round(fpDayMin * 1.15))
+        : idx >= 5
+          ? 150
+          : 75;
     return {
       dayIndex: idx,
       dateISO,
       maxMinutes:
         availMin !== null
           ? clip(Math.round(availMin), 0, 1440)
-          : idx >= 5
-            ? 150
-            : 75,
+          : defaultMaxMin,
       allowedSports: [...new Set(allowedSports)],
       availableEquipment,
       cognitiveLoadExpected: cogExp !== null ? clip(cogExp, 0, 100) : 35,
@@ -1614,12 +2011,26 @@ export function generateWeeklyDraft({
       ctl0: safeCtl0,
       ...priorContext,
     },
+    athleteFootprint: resolvedFootprint,
   });
+
+  const hasSv2OrFtpGoal =
+    Array.isArray(trajectoryContext?.goalGaps) &&
+    trajectoryContext.goalGaps.some(
+      (g) =>
+        g &&
+        g.category === "physio" &&
+        (g.metric === "sv2W" || g.metric === "ftpW") &&
+        (g.gap ?? 0) > 0
+    );
+  const useThresholdArchetypeForZ2 =
+    hasSv2OrFtpGoal || String(modelType).toUpperCase() === "THRESHOLD";
 
   // Compilation finale via workoutBuilder.js
   const sessions = [];
   for (const ds of solved.days) {
     let slotCounter = 0;
+    const dayTypMin = resolveDayTypicalMin(normResolvedFp, ds.dayIndex);
     for (const ev of ds.events) {
       if (ev.locked) {
         sessions.push({
@@ -1632,7 +2043,11 @@ export function generateWeeklyDraft({
       }
 
       slotCounter += 1;
-      const compiled = buildWorkoutFromArchetype(ev.type, {
+      const archetypeArg =
+        ev.type === "KEY_Z2" && useThresholdArchetypeForZ2
+          ? "THRESHOLD_SV2"
+          : ev.type;
+      const compiled = buildWorkoutFromArchetype(archetypeArg, {
         sport: ev.sport,
         durationMin: ev.durationMin,
         ankleWarning: ankleStop || ankleWarn,
@@ -1641,6 +2056,14 @@ export function generateWeeklyDraft({
       });
 
       const slotSlug = `${ev.type.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${slotCounter}`;
+      const evolutionNote = buildSessionEvolutionNote({
+        slotType: ev.type,
+        compiledName: compiled.name,
+        durationMin: compiled.durationMin,
+        dayTypicalMin: dayTypMin,
+        footprint: normResolvedFp,
+        trajectoryContext,
+      });
       sessions.push({
         ...compiled,
         date: ds.dateISO,
@@ -1649,6 +2072,7 @@ export function generateWeeklyDraft({
         external_id: `webplanner:${ds.dateISO}:${slotSlug}`,
         intensityTier: ev.intensityTier,
         isEccentricKbox: Boolean(ev.isEccentricKbox),
+        evolutionNote,
         lockedManual: false,
       });
     }
@@ -1679,10 +2103,37 @@ export function generateWeeklyDraft({
         start_date_local: `${ds.dateISO}T20:00:00`,
         external_id: `webplanner:${ds.dateISO}:${slotSlug}`,
         reason: noteSpec.reason,
+        evolutionNote: `Soutien récupération & régulation autonome (${noteSpec.reason})`,
         lockedManual: false,
       });
     }
   }
+
+  const plannedHours =
+    Math.round((solved.summary.totalMinutes / 60) * 10) / 10;
+  const plannedTss = solved.summary.totalTss;
+  const baselineHours =
+    finiteOrNull(normResolvedFp?.weeklyHoursAvg) ??
+    finiteOrNull(trajectoryContext?.evolutionDelta?.baselineHours) ??
+    finiteOrNull(trajectoryContext?.baselineWeeklyHours) ??
+    Math.round((baseDur / 60) * 10) / 10;
+  const baselineTss =
+    finiteOrNull(normResolvedFp?.weeklyTssAvg) ??
+    finiteOrNull(trajectoryContext?.evolutionDelta?.baselineTss) ??
+    finiteOrNull(trajectoryContext?.baselineWeeklyTss) ??
+    baseTss;
+
+  const baselineComparison = {
+    baselineHours: Math.round(baselineHours * 10) / 10,
+    plannedHours,
+    deltaHours: Math.round((plannedHours - baselineHours) * 10) / 10,
+    baselineTss: Math.round(baselineTss),
+    plannedTss: Math.round(plannedTss),
+    deltaTss: Math.round(plannedTss - baselineTss),
+    objectiveSummary:
+      trajectoryContext?.evolutionDelta?.rationale ??
+      `Plan ${modelType} calibré (${plannedHours}h / ${plannedTss} TSS).`,
+  };
 
   return {
     weekKey: weekIso,
@@ -1690,7 +2141,10 @@ export function generateWeeklyDraft({
     modelType,
     distributionMode,
     sessions,
-    summary: solved.summary,
+    summary: {
+      ...solved.summary,
+      baselineComparison,
+    },
   };
 }
 
@@ -1828,6 +2282,9 @@ export function recalibrateDraftForToday({
       start_date_local: session.start_date_local,
       external_id: session.external_id,
       intensityTier: Math.min(session.intensityTier ?? 1, maxTier),
+      evolutionNote: session.evolutionNote
+        ? `${session.evolutionNote} · Recalibré (${reason})`
+        : reason,
       lockedManual: false,
     };
 
