@@ -7,10 +7,19 @@
  */
 
 import { DEFAULT_SISTER_APP_URLS } from "./plannerVault.js";
-import { computeAthleteWeeklyFootprint } from "./storage.js";
+import { CLOUD_SYNC_SCHEMA, computeAthleteWeeklyFootprint } from "./storage.js";
+import {
+  pullJsonSnapshotFromDrive,
+  pushJsonSnapshotToDrive,
+} from "./driveSync.js";
 
 export const INTERVALS_BASE_URL = "https://intervals.icu/api/v1";
 export const WEBPLANNER_EXTERNAL_PREFIX = "webplanner:";
+export const CLOUD_STATE_EXTERNAL_ID = "webplanner:cloud_state:v1";
+export const CLOUD_STATE_SENTINEL_DATE = "2099-12-31T00:00:00";
+const CLOUD_JSON_START = "[WEBPLANNER_CLOUD_JSON_START]";
+const CLOUD_JSON_END = "[WEBPLANNER_CLOUD_JSON_END]";
+const MAX_CLOUD_NOTE_BYTES = 60 * 1024;
 
 export const CUSTOM_WELLNESS_FIELDS = Object.freeze([
   "HandgripGauche",
@@ -1223,6 +1232,10 @@ export async function syncIntervalsDatabase({
   storageApi,
   fullBackfillDays = 365,
   wellnessDays = 180,
+  syncCloudState = true,
+  driveSyncInstance = null,
+  driveWebhookUrl = "",
+  driveSecret = "",
   fetchImpl = globalThis.fetch,
   onProgress = null,
   timeoutMs = 20000,
@@ -1406,6 +1419,40 @@ export async function syncIntervalsDatabase({
     totalWellnessDays: allWellness.length,
   });
 
+  let cloudSync = null;
+  if (syncCloudState && typeof storageApi.mergeCloudSyncBundle === "function") {
+    try {
+      const pulled = await pullCloudStateFromIntervals({
+        athleteId,
+        apiKey,
+        driveSyncInstance,
+        driveWebhookUrl,
+        driveSecret,
+        fetchImpl,
+        timeoutMs: Math.min(timeoutMs, 15000),
+        maxRetries,
+      });
+      if (pulled.found && pulled.bundle) {
+        const mergeRes = await storageApi.mergeCloudSyncBundle(pulled.bundle);
+        cloudSync = {
+          ok: true,
+          found: true,
+          source: pulled.source,
+          updatedAt: pulled.updatedAt,
+          mergeRes,
+        };
+      } else {
+        cloudSync = { ok: true, found: false, source: "none" };
+      }
+    } catch (err) {
+      cloudSync = {
+        ok: false,
+        found: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
   return {
     mode,
     profile,
@@ -1417,5 +1464,246 @@ export async function syncIntervalsDatabase({
     athleteFootprint,
     snapshot: savedSnapshot,
     syncMeta,
+    cloudSync,
+  };
+}
+
+const FORBIDDEN_CLOUD_FIELDS = new Set([
+  "INTERVALS_API_KEY",
+  "GEMINI_API_KEY",
+  "DRIVE_WEBHOOK_SECRET",
+  "apiKey",
+  "secret",
+  "password",
+]);
+
+function scrubCloudSecrets(value, depth = 0) {
+  if (depth > 40 || value === null || typeof value !== "object") {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => scrubCloudSecrets(item, depth + 1));
+  }
+  const out = {};
+  for (const key of Object.keys(value)) {
+    if (DANGEROUS_KEYS.has(key) || FORBIDDEN_CLOUD_FIELDS.has(key)) continue;
+    out[key] = scrubCloudSecrets(value[key], depth + 1);
+  }
+  return out;
+}
+
+function extractCloudBundleFromNoteDescription(description) {
+  if (typeof description !== "string" || !description) return null;
+  const startIdx = description.indexOf(CLOUD_JSON_START);
+  const endIdx = description.indexOf(CLOUD_JSON_END);
+  if (startIdx === -1 || endIdx === -1 || endIdx <= startIdx) return null;
+  const jsonText = description
+    .slice(startIdx + CLOUD_JSON_START.length, endIdx)
+    .trim();
+  if (!jsonText) return null;
+  try {
+    const parsed = sanitizeJsonValue(JSON.parse(jsonText));
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      parsed.schema === CLOUD_SYNC_SCHEMA
+    ) {
+      return scrubCloudSecrets(parsed);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Pousse le bundle de synchronisation WebPlanner (`webplanner_cloud_v1`) vers la note
+ * sentinelle Intervals.icu `2099-12-31` (`webplanner:cloud_state:v1`) et en backup Drive optionnel.
+ */
+export async function pushCloudStateToIntervals({
+  athleteId = "0",
+  apiKey,
+  cloudBundle,
+  driveSyncInstance = null,
+  driveWebhookUrl = "",
+  driveSecret = "",
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 15000,
+  maxRetries = 3,
+} = {}) {
+  const aid = normalizeAthleteId(athleteId);
+  const authHeader = buildBasicAuthHeader(apiKey);
+  const cleanBundle = scrubCloudSecrets(sanitizeJsonValue(cloudBundle));
+  if (
+    !cleanBundle ||
+    typeof cleanBundle !== "object" ||
+    cleanBundle.schema !== CLOUD_SYNC_SCHEMA
+  ) {
+    throw new Error("`cloudBundle` valide (schema webplanner_cloud_v1) requis.");
+  }
+
+  const encoder = new TextEncoder();
+  let serialized = JSON.stringify(cleanBundle);
+  if (encoder.encode(serialized).byteLength > MAX_CLOUD_NOTE_BYTES) {
+    const trimmed = {
+      ...cleanBundle,
+      recentDrafts: Array.isArray(cleanBundle.recentDrafts)
+        ? cleanBundle.recentDrafts.slice(0, 1)
+        : [],
+    };
+    serialized = JSON.stringify(trimmed);
+  }
+  const description = `${CLOUD_JSON_START}\n${serialized}\n${CLOUD_JSON_END}`;
+  const byteLength = encoder.encode(description).byteLength;
+  if (byteLength > MAX_CLOUD_NOTE_BYTES) {
+    throw new Error(
+      `Bundle cloud trop volumineux (${byteLength} octets > ${MAX_CLOUD_NOTE_BYTES}).`
+    );
+  }
+
+  const sentinelEvent = {
+    category: "NOTE",
+    type: "Note",
+    start_date_local: CLOUD_STATE_SENTINEL_DATE,
+    name: "[WEBPLANNER_SYNC_STATE]",
+    external_id: CLOUD_STATE_EXTERNAL_ID,
+    description,
+  };
+
+  await fetchJsonWithBackoff(
+    `${INTERVALS_BASE_URL}/athlete/${aid}/events/bulk?upsert=true`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: authHeader,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify([sentinelEvent]),
+    },
+    { fetchImpl, timeoutMs, maxRetries }
+  );
+
+  let driveBackedUp = false;
+  let driveError = null;
+  if (typeof driveWebhookUrl === "string" && driveWebhookUrl.trim()) {
+    try {
+      const pushFn =
+        driveSyncInstance &&
+        typeof driveSyncInstance.pushJsonSnapshotToDrive === "function"
+          ? driveSyncInstance.pushJsonSnapshotToDrive
+          : pushJsonSnapshotToDrive;
+      await pushFn({
+        webhookUrl: driveWebhookUrl.trim(),
+        secret: driveSecret,
+        snapshotKey: "webplanner_cloud_state",
+        payload: cleanBundle,
+        fetchImpl,
+      });
+      driveBackedUp = true;
+    } catch (err) {
+      driveError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  return {
+    ok: true,
+    updatedAt: cleanBundle.updatedAt ?? new Date().toISOString(),
+    byteLength,
+    intervalsSynced: true,
+    driveBackedUp,
+    driveError,
+  };
+}
+
+/**
+ * Récupère le bundle de synchronisation WebPlanner (`webplanner_cloud_v1`) depuis
+ * la note sentinelle Intervals.icu (`2099-12-31`) et Google Drive (si configuré),
+ * en retenant la version au `updatedAt` le plus récent.
+ */
+export async function pullCloudStateFromIntervals({
+  athleteId = "0",
+  apiKey,
+  driveSyncInstance = null,
+  driveWebhookUrl = "",
+  driveSecret = "",
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 15000,
+  maxRetries = 3,
+} = {}) {
+  const aid = normalizeAthleteId(athleteId);
+  const authHeader = buildBasicAuthHeader(apiKey);
+
+  let intervalsBundle = null;
+  try {
+    const rawEvents = await fetchJsonWithBackoff(
+      `${INTERVALS_BASE_URL}/athlete/${aid}/events?oldest=2099-12-30&newest=2099-12-31`,
+      {
+        method: "GET",
+        headers: { Authorization: authHeader, Accept: "application/json" },
+      },
+      { fetchImpl, timeoutMs, maxRetries }
+    );
+    const list = Array.isArray(rawEvents) ? rawEvents : [];
+    const sentinel = list.find(
+      (ev) =>
+        ev &&
+        (ev.external_id === CLOUD_STATE_EXTERNAL_ID ||
+          ev.name === "[WEBPLANNER_SYNC_STATE]")
+    );
+    if (sentinel?.description) {
+      intervalsBundle = extractCloudBundleFromNoteDescription(
+        String(sentinel.description)
+      );
+    }
+  } catch (err) {
+    if (!(typeof driveWebhookUrl === "string" && driveWebhookUrl.trim())) {
+      throw err;
+    }
+  }
+
+  let driveBundle = null;
+  if (typeof driveWebhookUrl === "string" && driveWebhookUrl.trim()) {
+    try {
+      const pullFn =
+        driveSyncInstance &&
+        typeof driveSyncInstance.pullJsonSnapshotFromDrive === "function"
+          ? driveSyncInstance.pullJsonSnapshotFromDrive
+          : pullJsonSnapshotFromDrive;
+      const dRes = await pullFn({
+        webhookUrl: driveWebhookUrl.trim(),
+        secret: driveSecret,
+        snapshotKey: "webplanner_cloud_state",
+        fetchImpl,
+      });
+      const candidate = sanitizeJsonValue(dRes?.data);
+      if (
+        dRes?.found &&
+        candidate &&
+        typeof candidate === "object" &&
+        candidate.schema === CLOUD_SYNC_SCHEMA
+      ) {
+        driveBundle = scrubCloudSecrets(candidate);
+      }
+    } catch {
+      // Fallback silencieux si Drive indisponible
+    }
+  }
+
+  if (!intervalsBundle && !driveBundle) {
+    return { found: false, source: "none", bundle: null, updatedAt: null };
+  }
+
+  const iMs = Date.parse(String(intervalsBundle?.updatedAt ?? "")) || 0;
+  const dMs = Date.parse(String(driveBundle?.updatedAt ?? "")) || 0;
+  const useDrive = Boolean(driveBundle && (!intervalsBundle || dMs > iMs));
+  const chosen = useDrive ? driveBundle : intervalsBundle;
+
+  return {
+    found: true,
+    source: useDrive ? "drive" : "intervals",
+    bundle: chosen,
+    updatedAt: chosen?.updatedAt ?? null,
   };
 }

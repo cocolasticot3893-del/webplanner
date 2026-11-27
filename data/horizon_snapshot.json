@@ -1,6 +1,6 @@
 {
   "source": "duckdb_long_term",
-  "generatedAt": "2026-11-26T17:10:18.660741Z",
+  "generatedAt": "2026-11-27T18:26:49.908780Z",
   "windowDays": 379,
   "baselineDays": 60,
   "activitiesCount": 320,
@@ -670,5 +670,52 @@
     "maxEccentricStrain": 0.0,
     "maxHandgripKg": 51.1,
     "latestActivityDate": "2026-11-25"
+  },
+  "durabilityProfile": {
+    "streamsAnalyzedCount": 195,
+    "bucketsKjKg": [
+      0,
+      15,
+      30,
+      45
+    ],
+    "mmp5sByBucket": {
+      "0": 979.2,
+      "15": 963.2,
+      "30": 923.1,
+      "45": 988.6
+    },
+    "mmp1mByBucket": {
+      "0": 462.6,
+      "15": 509.0,
+      "30": 532.9,
+      "45": 514.3
+    },
+    "mmp5mByBucket": {
+      "0": 402.3,
+      "15": 426.8,
+      "30": 423.3,
+      "45": 397.1
+    },
+    "mmp20mByBucket": {
+      "0": 356.0,
+      "15": 399.7,
+      "30": 379.9,
+      "45": 370.3
+    },
+    "retention5mAt30KjKgPct": 99.2,
+    "retention20mAt30KjKgPct": 95.0,
+    "recommendedLateRideFactor": 0.95
+  },
+  "ventilatoryThresholds": {
+    "streamsWithTymewearCount": 10,
+    "sv1WattsObserved": 245.0,
+    "sv1HrObserved": 130.0,
+    "sv1VeLMin": 79.0,
+    "sv1RfRpm": 39.9,
+    "sv2WattsObserved": 267.0,
+    "sv2HrObserved": 138.0,
+    "sv2VeLMin": 88.0,
+    "sv2RfRpm": 44.2
   }
 }

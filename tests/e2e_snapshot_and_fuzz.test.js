@@ -17,6 +17,7 @@ import {
   computeCalendarDiff,
   pushWeeklyDraftToIntervals,
 } from "../intervalsPlannerClient.js";
+import { buildWorkoutFromArchetype } from "../workoutBuilder.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = join(__dirname, "..");
@@ -81,6 +82,22 @@ describe("E2E Inter-Couches Python DuckDB (horizon_snapshot.json) <-> PWA JS", (
       storedSnap.data.longTermLoadEnvelope.maxSustainableCtl,
       realSnapshot.longTermLoadEnvelope.maxSustainableCtl
     );
+
+    // Vérifier que workoutBuilder injecte VE_SV1 (79 L/min) et VE_SV2 (88 L/min) depuis ventilatoryThresholds plat
+    assert.ok(realSnapshot.ventilatoryThresholds);
+    const sv1Workout = buildWorkoutFromArchetype("ENDURANCE_SV1", {
+      durationMin: 90,
+      athleteProfile: realSnapshot.profile,
+      ventilatoryThresholds: realSnapshot.ventilatoryThresholds,
+    });
+    assert.ok(sv1Workout.description.includes("79 L/min"));
+
+    const sv2Workout = buildWorkoutFromArchetype("THRESHOLD_SV2", {
+      durationMin: 90,
+      athleteProfile: realSnapshot.profile,
+      ventilatoryThresholds: realSnapshot.ventilatoryThresholds,
+    });
+    assert.ok(sv2Workout.description.includes("88 L/min"));
 
     // 3. Objectifs sur les 3 types : event A, physio (SV1 / SV2), volume
     const gEventA = await storage.saveGoal({

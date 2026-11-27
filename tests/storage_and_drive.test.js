@@ -320,10 +320,10 @@ describe("plannerVault.js — coffre-fort partagé et réglages WebPlanner", () 
   });
 });
 
-describe("storage.js — base locale WebPlanner (DB v3 : 9 stores + empreinte 25h + blueprints + anti-pollution)", () => {
-  it("expose webplanner_db_v1 (v3) et les 9 stores attendus", () => {
+describe("storage.js — base locale WebPlanner (DB v4 : 10 stores + empreinte 25h + blueprints + progression + anti-pollution)", () => {
+  it("expose webplanner_db_v1 (v4) et les 10 stores attendus", () => {
     assert.equal(DB_NAME, "webplanner_db_v1");
-    assert.equal(DB_VERSION, 3);
+    assert.equal(DB_VERSION, 4);
     assert.deepEqual(STORE_NAMES, [
       "goals",
       "mesocycles",
@@ -334,6 +334,7 @@ describe("storage.js — base locale WebPlanner (DB v3 : 9 stores + empreinte 25
       "intervals_wellness",
       "intervals_sync_meta",
       "training_blueprints",
+      "progression_levels",
     ]);
   });
 

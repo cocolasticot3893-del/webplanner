@@ -12,6 +12,7 @@ import unittest
 import duckdb
 import httpx
 import numpy as np
+import polars as pl
 
 ANALYTICS_DIR = Path(__file__).resolve().parents[1]
 if str(ANALYTICS_DIR) not in sys.path:
@@ -49,6 +50,8 @@ class TestHorizonPipeline(unittest.TestCase):
         self.snapshot_path = self.tmp_dir / "horizon_snapshot.json"
         self.exports_dir = self.tmp_dir / "exports"
         self.exports_dir.mkdir(parents=True, exist_ok=True)
+        self.streams_dir = self.tmp_dir / "streams"
+        self.streams_dir.mkdir(parents=True, exist_ok=True)
         self.parquet_path = self.tmp_dir / "missing.parquet"
 
     def tearDown(self) -> None:
@@ -213,7 +216,7 @@ class TestHorizonPipeline(unittest.TestCase):
                 ],
             )
 
-            snap = compute_horizon_snapshot(con)
+            snap = compute_horizon_snapshot(con, streams_dir=self.streams_dir)
             self.assertEqual(snap.source, "duckdb_long_term")
             self.assertEqual(snap.activitiesCount, 90)
             self.assertEqual(snap.wellnessDaysCount, 90)
@@ -326,6 +329,7 @@ class TestHorizonPipeline(unittest.TestCase):
         snap, size_bytes = run_pipeline(
             db_path=self.db_path,
             snapshot_path=self.snapshot_path,
+            streams_dir=self.streams_dir,
             use_local_sources=False,
             use_sync_api=True,
             push_drive=True,
@@ -388,7 +392,7 @@ class TestHorizonPipeline(unittest.TestCase):
         con = duckdb.connect(str(self.db_path))
         try:
             ensure_schema(con)
-            snap = compute_horizon_snapshot(con)
+            snap = compute_horizon_snapshot(con, streams_dir=self.streams_dir)
         finally:
             con.close()
 
@@ -413,6 +417,7 @@ class TestHorizonPipeline(unittest.TestCase):
             run_pipeline(
                 db_path=self.db_path,
                 snapshot_path=self.snapshot_path,
+                streams_dir=self.streams_dir,
                 use_local_sources=False,
                 use_sync_api=False,
                 push_drive=True,
@@ -447,6 +452,103 @@ class TestHorizonPipeline(unittest.TestCase):
         self.assertEqual(loaded["INTERVALS_API_KEY"], 'abc!def"ghi')
         self.assertEqual(loaded["INTERVALS_ATHLETE_ID"], "i98765")
         self.assertNotIn("UNRELATED_KEY", loaded)
+
+    def test_streams_durability_kj_kg_and_tymewear_thresholds(self) -> None:
+        # Poids athlète 70 kg :
+        #   - Tranche "0" (< 10 kJ/kg = < 700 kJ) : 1200s à 400 W = 480 kJ (6.86 kJ/kg)
+        #   - Phase de charge intermédiaire vers 1820 kJ (26.0 kJ/kg) : 5360s à 250 W = 1340 kJ
+        #   - Tranche "30" (25-40 kJ/kg) : 1200s à 376 W (94 % de 400 W -> facteur 0.94)
+        #   - Tranche "45" (>= 40 kJ/kg) : remplissage jusqu'à > 40 kJ/kg puis 300s à 350 W
+        w_fresh = np.full(1200, 400.0)
+        w_mid = np.full(5360, 250.0)
+        w_30 = np.full(1200, 376.0)  # +451.2 kJ -> milieu à ~29.2 kJ/kg
+        w_bridge = np.full(2600, 250.0)  # +650 kJ -> total ~2921 kJ = 41.7 kJ/kg
+        w_45 = np.full(300, 350.0)
+        watts = np.concatenate([w_fresh, w_mid, w_30, w_bridge, w_45])
+        n = watts.size
+        time_arr = np.arange(n, dtype=np.int64)
+
+        # Injection de bandes TymeWear SV1 (dfa_a1 in [0.72, 0.78]) et SV2 ([0.47, 0.53])
+        # + quelques points bruités (artifacts=12.0) qui doivent être ignorés
+        dfa = np.full(n, 1.05, dtype=np.float64)
+        hr = np.full(n, 120.0, dtype=np.float64)
+        ve = np.full(n, 55.0, dtype=np.float64)
+        rf = np.full(n, 28.0, dtype=np.float64)
+        art = np.zeros(n, dtype=np.float64)
+
+        # 50 points valides SV1 (watts=250.0 depuis w_mid)
+        dfa[2000:2050] = 0.75
+        hr[2000:2050] = 132.0
+        ve[2000:2050] = 78.0
+        rf[2000:2050] = 39.0
+        # 20 points bruités dans SV1 (artifacts >= 5) à exclure
+        dfa[2100:2120] = 0.75
+        hr[2100:2120] = 199.0
+        ve[2100:2120] = 150.0
+        art[2100:2120] = 12.0
+
+        # 50 points valides SV2 (watts=376.0 depuis w_30)
+        dfa[6600:6650] = 0.50
+        hr[6600:6650] = 162.0
+        ve[6600:6650] = 112.0
+        rf[6600:6650] = 48.0
+
+        stream_file = self.streams_dir / "i_synth_01.parquet"
+        pl.DataFrame(
+            {
+                "activity_id": ["i_synth_01"] * n,
+                "time": time_arr,
+                "watts": watts,
+                "heartrate": hr,
+                "dfa_a1": dfa,
+                "respiration": rf,
+                "tidal_volume_min": ve,
+                "artifacts": art,
+            }
+        ).write_parquet(stream_file)
+
+        con = duckdb.connect(str(self.db_path))
+        try:
+            ensure_schema(con)
+            upsert_wellness(
+                con, [{"date": "2026-11-20", "weight": 70.0, "hrv": 70.0, "source": "test"}]
+            )
+            upsert_activities(
+                con,
+                [
+                    {
+                        "id": "i_synth_01",
+                        "start_date_local": "2026-11-20T09:00:00",
+                        "type": "Ride",
+                        "moving_time": float(n),
+                        "icu_training_load": 180.0,
+                        "source": "test",
+                    }
+                ],
+            )
+            snap = compute_horizon_snapshot(con, streams_dir=self.streams_dir)
+            self.assertIsNotNone(snap.durabilityProfile)
+            assert snap.durabilityProfile is not None
+            self.assertEqual(snap.durabilityProfile.streamsAnalyzedCount, 1)
+            self.assertEqual(snap.durabilityProfile.mmp20mByBucket["0"], 400.0)
+            self.assertEqual(snap.durabilityProfile.mmp20mByBucket["30"], 376.0)
+            self.assertEqual(snap.durabilityProfile.mmp5mByBucket["45"], 350.0)
+            self.assertEqual(snap.durabilityProfile.retention20mAt30KjKgPct, 94.0)
+            self.assertEqual(snap.durabilityProfile.recommendedLateRideFactor, 0.94)
+
+            self.assertIsNotNone(snap.ventilatoryThresholds)
+            assert snap.ventilatoryThresholds is not None
+            self.assertEqual(snap.ventilatoryThresholds.streamsWithTymewearCount, 1)
+            self.assertEqual(snap.ventilatoryThresholds.sv1WattsObserved, 250.0)
+            self.assertEqual(snap.ventilatoryThresholds.sv1HrObserved, 132.0)
+            self.assertEqual(snap.ventilatoryThresholds.sv1VeLMin, 78.0)
+            self.assertEqual(snap.ventilatoryThresholds.sv1RfRpm, 39.0)
+            self.assertEqual(snap.ventilatoryThresholds.sv2WattsObserved, 376.0)
+            self.assertEqual(snap.ventilatoryThresholds.sv2HrObserved, 162.0)
+            self.assertEqual(snap.ventilatoryThresholds.sv2VeLMin, 112.0)
+            self.assertEqual(snap.ventilatoryThresholds.sv2RfRpm, 48.0)
+        finally:
+            con.close()
 
 
 if __name__ == "__main__":

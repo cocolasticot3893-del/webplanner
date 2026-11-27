@@ -5,6 +5,7 @@ import { DEFAULT_SISTER_APP_URLS } from "../plannerVault.js";
 import {
   ARCHETYPE_IDS,
   buildWorkoutFromArchetype,
+  simulateWorkoutWPrimeBalance,
 } from "../workoutBuilder.js";
 import {
   EWMA_GAMMA_CTL,
@@ -13,18 +14,20 @@ import {
   computeMultidimensionalReadiness,
   computeTaperVolumeFactor,
   computeWeeklyTssForRampRate,
+  evaluateWeeklyClosedLoop,
   generateWeeklyDraft,
   phiTransfer,
   recalibrateDraftForToday,
+  reoptimizeRemainingWeek,
 } from "../plannerEngine.js";
 import {
   buildDeterministicCoachBriefing,
   generateCoachBriefingWithGemini,
 } from "../geminiCoach.js";
 
-describe("workoutBuilder.js — 10 archétypes Intervals.icu et passerelles PWA", () => {
-  it("compile les 10 archétypes avec syntaxe native Intervals.icu et liens SISTER_APP_URLS", () => {
-    assert.equal(ARCHETYPE_IDS.length, 10);
+describe("workoutBuilder.js — 11 archétypes Intervals.icu et passerelles PWA", () => {
+  it("compile les 11 archétypes avec syntaxe native Intervals.icu et liens SISTER_APP_URLS", () => {
+    assert.equal(ARCHETYPE_IDS.length, 11);
 
     for (const id of ARCHETYPE_IDS) {
       const w = buildWorkoutFromArchetype(id, {
@@ -922,5 +925,261 @@ describe("Transfert Profond Blueprint -> Moteur & Workouts", () => {
       trainingBlueprint: blueprint,
     });
     assert.equal(overridden.modelType, "POLARIZED");
+  });
+});
+
+describe("Chantier 3 — Progression Levels, W' Skiba, Thermique CORE, Grind Poker & Boucle Fermée", () => {
+  const profile = { ftpW: 320, sv1W: 230, sv2W: 305, cpW: 320, wPrimeJ: 18000 };
+
+  it("compile le nouvel archétype #11 HEAT_ACCLIMATION_CORE avec cible CORE 38.3-38.6 °C et plafond < 38.8 °C", () => {
+    const heat = buildWorkoutFromArchetype("HEAT_ACCLIMATION_CORE", {
+      durationMin: 60,
+      sodiumMgPerH: 900,
+      athleteProfile: profile,
+    });
+    assert.equal(heat.archetypeId, "HEAT_ACCLIMATION_CORE");
+    assert.equal(heat.category, "WORKOUT");
+    assert.equal(heat.durationMin, 60);
+    assert.ok(heat.description.includes("38.3-38.6"));
+    assert.ok(heat.description.includes("< 38.8"));
+    assert.ok(heat.description.includes("900 mg Na+/h"));
+    assert.equal(heat.nutritionProtocol.sodiumMgPerH, 900);
+    assert.ok(heat.cues.some((c) => c.includes("38.8")));
+  });
+
+  it("module les intervalles selon progressionLevel (Lv 2 vs Lv 8), lateRideDecayFactor Vekta et ventilatoryThresholds TymeWear", () => {
+    const lv2 = buildWorkoutFromArchetype("THRESHOLD_SV2", {
+      durationMin: 140,
+      effortSignature: "steady_tte",
+      progressionLevel: 2.0,
+      athleteProfile: profile,
+    });
+    const lv8 = buildWorkoutFromArchetype("THRESHOLD_SV2", {
+      durationMin: 160,
+      effortSignature: "steady_tte",
+      progressionLevel: 8.0,
+      athleteProfile: profile,
+    });
+    assert.ok(lv2.name.includes("4x8m"), `Lv 2 attendu 4x8m, reçu ${lv2.name}`);
+    assert.ok(
+      lv8.name.includes("3x18m") || lv8.name.includes("2x25m"),
+      `Lv 8 attendu 3x18m ou 2x25m, reçu ${lv8.name}`
+    );
+
+    const vo2Lv2 = buildWorkoutFromArchetype("VO2MAX_TABATA", {
+      durationMin: 90,
+      progressionLevel: 2.0,
+      athleteProfile: profile,
+    });
+    const vo2Lv9 = buildWorkoutFromArchetype("VO2MAX_TABATA", {
+      durationMin: 120,
+      progressionLevel: 9.0,
+      athleteProfile: profile,
+    });
+    assert.equal((vo2Lv2.description.match(/Main set 8x/g) ?? []).length, 2);
+    assert.equal((vo2Lv9.description.match(/Main set 12x/g) ?? []).length, 3);
+
+    // Calibration Vekta 0.95 en fatigued_kj + repères TymeWear
+    const decayed = buildWorkoutFromArchetype("THRESHOLD_SV2", {
+      durationMin: 180,
+      placementMode: "fatigued_kj",
+      effortSignature: "steady_tte",
+      progressionLevel: 5.5,
+      lateRideDecayFactor: 0.95,
+      ventilatoryThresholds: { sv1VeLMin: 78, sv1RfRpm: 28, sv2VeLMin: 118, sv2RfRpm: 36 },
+      athleteProfile: profile,
+    });
+    // 98-100% * 0.95 = 93-95%
+    assert.ok(decayed.description.includes("93-95%"), `Attendu 93-95%, reçu:\n${decayed.description}`);
+    assert.ok(decayed.description.includes("VE_SV1 <= 78 L/min"));
+    assert.ok(decayed.description.includes("VE_SV2 <= 118 L/min"));
+    assert.equal(decayed.lateRideDecayFactor, 0.95);
+  });
+
+  it("simule CP / W' Balance de Skiba et déclenche le garde-fou automatique sur séance supra-CP impossible", () => {
+    // 1. Vérification équation directe de Skiba
+    const sim = simulateWorkoutWPrimeBalance({
+      cpW: 300,
+      wPrimeJ: 15000,
+      segments: [
+        { durationSec: 120, watts: 400 }, // déplète 100W * 120s = 12000 J -> reste 3000 J (20%)
+        { durationSec: 60, watts: 150 },  // récupère vers 15000 J
+      ],
+    });
+    assert.equal(sim.minBalanceJ, 3000);
+    assert.equal(sim.minBalancePct, 20);
+    assert.ok(sim.finalBalanceJ > 3000 && sim.finalBalanceJ < 15000);
+
+    // 2. Séance VO2max impossible avec W' = 6500 J et CP = 280 W -> autoAdjusted = true & minBalancePct >= 8 %
+    const impossible = buildWorkoutFromArchetype("VO2MAX_TABATA", {
+      durationMin: 90,
+      progressionLevel: 9.5,
+      effortSignature: "stochastic_surges",
+      cpW: 280,
+      wPrimeJ: 6500,
+      athleteProfile: { ftpW: 320, sv1W: 225, sv2W: 300 },
+    });
+    assert.ok(impossible.wPrimeCheck !== null);
+    assert.equal(impossible.wPrimeCheck.autoAdjusted, true);
+    assert.ok(
+      impossible.wPrimeCheck.minBalancePct >= 8.0,
+      `Garde-fou Skiba doit ramener minBalancePct >= 8%, reçu ${impossible.wPrimeCheck.minBalancePct}%`
+    );
+    assert.ok(impossible.cues.some((c) => c.includes("Skiba")));
+  });
+
+  it("couple les créneaux Grind Poker (placement 08:30 avant afternoon_grind, 17:30 + NSDR après morning_grind, évite deep work)", () => {
+    const availPoker = {
+      id: "tpl_poker",
+      days: {
+        mon: { availableMinutes: 120, allowedSports: ["Ride"], cognitiveLoadSlot: "full_day_deep_work", cognitiveHours: 9 },
+        tue: { availableMinutes: 120, allowedSports: ["Ride"], cognitiveLoadSlot: "afternoon_grind", cognitiveHours: 4 },
+        wed: { availableMinutes: 120, allowedSports: ["Ride"], cognitiveLoadSlot: "morning_grind", cognitiveHours: 4 },
+        thu: { availableMinutes: 120, allowedSports: ["Ride"], cognitiveLoadSlot: "none", cognitiveHours: 1 },
+        fri: { availableMinutes: 120, allowedSports: ["Ride"], cognitiveLoadSlot: "full_day_deep_work", cognitiveHours: 10 },
+        sat: { availableMinutes: 240, allowedSports: ["Ride"], cognitiveLoadSlot: "none", cognitiveHours: 0 },
+        sun: { availableMinutes: 180, allowedSports: ["Ride"], cognitiveLoadSlot: "none", cognitiveHours: 0 },
+      },
+    };
+
+    const draft = generateWeeklyDraft({
+      weekIso: "2026-W49",
+      trajectoryContext: {
+        currentCtl: 75,
+        currentWeek: { tssTarget: 560, durationMinTarget: 720 },
+      },
+      availabilityTemplate: availPoker,
+      athleteProfile: profile,
+      progressionLevels: { endurance: 5, tempo: 6, threshold: 6, vo2max: 5 },
+      mesocycleWeekIndex: 2, // +0.5 intra-mésocycle
+      horizonSnapshot: {
+        durabilityProfile: { recommendedLateRideFactor: 0.94 },
+        ventilatoryThresholds: { sv1VeLMin: 80, sv1RfRpm: 29, sv2VeLMin: 120, sv2RfRpm: 36 },
+        thresholdHistory: [{ cpW: 320, wPrimeJ: 19000 }],
+      },
+    });
+
+    const workouts = draft.sessions.filter((s) => s.category === "WORKOUT");
+    // Aucune séance clé sur mon / fri (full_day_deep_work, cognitiveHours >= 9)
+    const keysOnDeepWork = workouts.filter(
+      (w) => (w.intensityTier ?? 0) >= 2 && (w.date === "2026-11-30" || w.date === "2026-12-04")
+    );
+    assert.equal(keysOnDeepWork.length, 0, "Les séances clés doivent éviter full_day_deep_work");
+
+    // Mardi (afternoon_grind) -> 08:30:00
+    const tueWorkout = workouts.find((w) => w.date === "2026-12-01");
+    if (tueWorkout) {
+      assert.match(tueWorkout.start_date_local, /T08:30:00$/);
+      assert.ok(tueWorkout.evolutionNote.includes("08h30"));
+    }
+
+    // Mercredi (morning_grind) -> 17:30:00 + note NSDR
+    const wedWorkout = workouts.find((w) => w.date === "2026-12-02");
+    if (wedWorkout) {
+      assert.match(wedWorkout.start_date_local, /T17:30:00$/);
+      const wedNsdr = draft.sessions.find(
+        (s) => s.date === "2026-12-02" && s.archetypeId === "MENTAL_JITAI"
+      );
+      assert.ok(wedNsdr, "morning_grind doit ajouter une micro-récupération NSDR");
+    }
+
+    // Progression intra-mésocycle semaine 2 (+0.5)
+    assert.ok(workouts.some((w) => w.progressionLevel >= 5.5));
+  });
+
+  it("evaluateWeeklyClosedLoop et reoptimizeRemainingWeek gèrent sortie imprévue, séance manquée, dérive > 6% et anti-rattrapage", () => {
+    const avail = {
+      id: "tpl_loop",
+      days: {
+        mon: { availableMinutes: 90, allowedSports: ["Ride"] },
+        tue: { availableMinutes: 90, allowedSports: ["Ride"] },
+        wed: { availableMinutes: 120, allowedSports: ["Ride"] },
+        thu: { availableMinutes: 90, allowedSports: ["Ride"] },
+        fri: { availableMinutes: 90, allowedSports: ["Ride"] },
+        sat: { availableMinutes: 240, allowedSports: ["Ride"] },
+        sun: { availableMinutes: 180, allowedSports: ["Ride"] },
+      },
+    };
+    const draft = generateWeeklyDraft({
+      weekIso: "2026-W49", // 2026-11-30 (Lun) .. 2026-12-06 (Dim)
+      trajectoryContext: {
+        currentCtl: 70,
+        currentWeek: { tssTarget: 500, durationMinTarget: 620 },
+      },
+      availabilityTemplate: avail,
+      athleteProfile: profile,
+    });
+
+    // Activités réalisées Lun..Mer :
+    // - Lun 2026-11-30 : manqué (ou pas d'activité)
+    // - Mar 2026-12-01 : séance réalisée avec découplage élevé 7.8 %
+    // - Mer 2026-12-02 : grosse sortie imprévue de 4h (240m, 210 TSS)
+    const completed = [
+      {
+        id: "act_tue",
+        name: "Mardi Seuil Fatigué",
+        type: "Ride",
+        start_date_local: "2026-12-01T18:00:00",
+        moving_time: 5400,
+        icu_training_load: 85,
+        decoupling: 7.8,
+      },
+      {
+        id: "act_wed_huge",
+        name: "Sortie Imprévue 4h",
+        type: "Ride",
+        start_date_local: "2026-12-02T09:00:00",
+        moving_time: 14400,
+        icu_training_load: 210,
+        decoupling: 3.5,
+      },
+    ];
+
+    const closedLoop = evaluateWeeklyClosedLoop({
+      weeklyDraft: draft,
+      completedActivities: completed,
+      weekIso: "2026-W49",
+      todayIso: "2026-12-03", // Jeudi
+      progressionLevels: { endurance: 5.0, tempo: 5.0, threshold: 5.0, vo2max: 5.0, sprint: 5.0 },
+    });
+
+    assert.equal(closedLoop.actualTssToDate, 295);
+    assert.equal(closedLoop.highDecouplingDetected, true);
+    assert.ok(closedLoop.items.some((it) => it.status === "MISSED" || it.status === "UNPLANNED_EXTRA"));
+    // La séance de mardi avec découplage > 6 % ne doit pas recevoir de bonus positif
+    const tueItem = closedLoop.items.find((it) => it.date === "2026-12-01");
+    assert.ok(tueItem && tueItem.levelDelta <= 0);
+
+    // Ré-optimisation à partir de Jeudi 2026-12-03 après la grosse sortie de 4h Mercredi
+    const { updatedDraft, replanSummary } = reoptimizeRemainingWeek({
+      weeklyDraft: draft,
+      completedActivities: completed,
+      todayIso: "2026-12-03",
+      trajectoryContext: {
+        currentCtl: 70,
+        currentWeek: { tssTarget: 500, durationMinTarget: 620 },
+      },
+      availabilityTemplate: avail,
+      athleteProfile: profile,
+      progressionLevels: { endurance: 5.0, tempo: 5.0, threshold: 5.0, vo2max: 5.0, sprint: 5.0 },
+    });
+
+    assert.equal(updatedDraft.status, "reoptimized");
+    assert.equal(replanSummary.actualTssDone, 295);
+    assert.ok(replanSummary.frozenDates.includes("2026-11-30"));
+    assert.ok(replanSummary.frozenDates.includes("2026-12-01"));
+    assert.ok(replanSummary.frozenDates.includes("2026-12-02"));
+    assert.ok(!replanSummary.frozenDates.includes("2026-12-03"));
+
+    // Le passé (Lun..Mer) est conservé intact depuis le brouillon original
+    const origPast = draft.sessions.filter((s) => s.date < "2026-12-03");
+    const newPast = updatedDraft.sessions.filter((s) => s.date < "2026-12-03");
+    assert.equal(newPast.length, origPast.length);
+
+    // Garde-fou anti-rattrapage : pas de séance clé (tier >= 2) placée dès Jeudi (< 48h après grosse sortie Mer 09:00)
+    const thuKeys = updatedDraft.sessions.filter(
+      (s) => s.date === "2026-12-03" && s.category === "WORKOUT" && (s.intensityTier ?? 0) >= 2
+    );
+    assert.equal(thuKeys.length, 0, "Ne pas empiler de séance clé le lendemain d'une sortie de 4h");
   });
 });

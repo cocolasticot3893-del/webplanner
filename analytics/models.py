@@ -157,6 +157,34 @@ class RecentRecordsSummary(StrictModel):
     latestActivityDate: str | None = Field(default=None)
 
 
+class DurabilityProfileSummary(StrictModel):
+    """Courbes de durabilité stratifiées (0/15/30/45 kJ/kg) issues des streams."""
+
+    streamsAnalyzedCount: int = Field(ge=0)
+    bucketsKjKg: list[int] = Field(default_factory=lambda: [0, 15, 30, 45])
+    mmp5sByBucket: dict[str, float | None] = Field(default_factory=dict)
+    mmp1mByBucket: dict[str, float | None] = Field(default_factory=dict)
+    mmp5mByBucket: dict[str, float | None] = Field(default_factory=dict)
+    mmp20mByBucket: dict[str, float | None] = Field(default_factory=dict)
+    retention5mAt30KjKgPct: float | None = Field(default=None, ge=0, le=150)
+    retention20mAt30KjKgPct: float | None = Field(default=None, ge=0, le=150)
+    recommendedLateRideFactor: float | None = Field(default=None, ge=0.88, le=1.0)
+
+
+class VentilatoryThresholdsSummary(StrictModel):
+    """Calibration empirique SV1/SV2 via DFA a1 + TymeWear (VE, Rf) sur streams."""
+
+    streamsWithTymewearCount: int = Field(ge=0)
+    sv1WattsObserved: float | None = Field(default=None, gt=0)
+    sv1HrObserved: float | None = Field(default=None, gt=0)
+    sv1VeLMin: float | None = Field(default=None, gt=0)
+    sv1RfRpm: float | None = Field(default=None, gt=0)
+    sv2WattsObserved: float | None = Field(default=None, gt=0)
+    sv2HrObserved: float | None = Field(default=None, gt=0)
+    sv2VeLMin: float | None = Field(default=None, gt=0)
+    sv2RfRpm: float | None = Field(default=None, gt=0)
+
+
 class HorizonSnapshot(StrictModel):
     """Snapshot JSON compact exporté vers `data/horizon_snapshot.json` et Google Drive."""
 
@@ -175,3 +203,5 @@ class HorizonSnapshot(StrictModel):
     powerDurationCurve: PowerDurationCurveSummary
     thresholdHistory: list[ThresholdTrendPoint] = Field(default_factory=list)
     recentRecords: RecentRecordsSummary
+    durabilityProfile: DurabilityProfileSummary | None = Field(default=None)
+    ventilatoryThresholds: VentilatoryThresholdsSummary | None = Field(default=None)

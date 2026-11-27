@@ -4,7 +4,7 @@
  * Network-Only strict sur Intervals.icu, Gemini API et Google Apps Script.
  */
 
-const CACHE_NAME = "webplanner-v3";
+const CACHE_NAME = "webplanner-v4.1";
 
 const PRECACHE_ASSETS = [
   "./",
@@ -12,6 +12,7 @@ const PRECACHE_ASSETS = [
   "./styles.css",
   "./app.js",
   "./goalDiagnostic.js",
+  "./nutritionEngine.js",
   "./plannerEngine.js",
   "./workoutBuilder.js",
   "./geminiCoach.js",

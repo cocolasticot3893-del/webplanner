@@ -18,6 +18,7 @@ export const ARCHETYPE_IDS = Object.freeze([
   "ANKLE_THORACIC_MOBILITY",
   "AUTONOMIC_RECOVERY",
   "MENTAL_JITAI",
+  "HEAT_ACCLIMATION_CORE",
 ]);
 
 export const ARCHETYPES = Object.freeze({
@@ -111,6 +112,15 @@ export const ARCHETYPES = Object.freeze({
     defaultIf: 0.25,
     sisterApp: "webmental",
   },
+  HEAT_ACCLIMATION_CORE: {
+    id: "HEAT_ACCLIMATION_CORE",
+    index: 11,
+    label: "Acclimatation Thermique CORE",
+    defaultCategory: "WORKOUT",
+    defaultSport: "Ride",
+    defaultIf: 0.63,
+    sisterApp: "webbreath",
+  },
 });
 
 const SLOT_ALIAS_MAP = Object.freeze({
@@ -128,6 +138,7 @@ const SLOT_ALIAS_MAP = Object.freeze({
   ANKLE_THORACIC_MOBILITY: "ANKLE_THORACIC_MOBILITY",
   AUTONOMIC_RECOVERY: "AUTONOMIC_RECOVERY",
   MENTAL_JITAI: "MENTAL_JITAI",
+  HEAT_ACCLIMATION_CORE: "HEAT_ACCLIMATION_CORE",
 });
 
 /**
@@ -271,6 +282,276 @@ function computeTargetPreloadSplit({
 }
 
 /**
+ * Formate un pourcentage (ou plage) modulé par un facteur de dégradation `lateRideDecayFactor`.
+ */
+function scalePctValue(pct, factor) {
+  return clip(Math.round(pct * factor), 50, 220);
+}
+
+function formatPctRange(low, high, factor = 1.0) {
+  if (factor >= 0.999) return `${low}-${high}%`;
+  return `${scalePctValue(low, factor)}-${scalePctValue(high, factor)}%`;
+}
+
+function formatSinglePct(pct, factor = 1.0) {
+  if (factor >= 0.999) return `${pct}%`;
+  return `${scalePctValue(pct, factor)}%`;
+}
+
+/**
+ * Extrait les repères ventilatoires TymeWear (VE en L/min, Rf en rpm).
+ */
+function resolveVentilatoryInfo(vt) {
+  if (!vt || typeof vt !== "object") return null;
+  const sv1Ve = Number(vt.sv1VeLMin ?? vt.vt1?.veLMin ?? vt.sv1?.veLMin);
+  const sv1Rf = Number(vt.sv1RfRpm ?? vt.vt1?.rfRpm ?? vt.sv1?.rfRpm);
+  const sv2Ve = Number(vt.sv2VeLMin ?? vt.vt2?.veLMin ?? vt.sv2?.veLMin);
+  const sv2Rf = Number(vt.sv2RfRpm ?? vt.vt2?.rfRpm ?? vt.sv2?.rfRpm);
+  const hasSv1 = (Number.isFinite(sv1Ve) && sv1Ve > 0) || (Number.isFinite(sv1Rf) && sv1Rf > 0);
+  const hasSv2 = (Number.isFinite(sv2Ve) && sv2Ve > 0) || (Number.isFinite(sv2Rf) && sv2Rf > 0);
+  if (!hasSv1 && !hasSv2) return null;
+  const sv1Tag = hasSv1
+    ? `VE_SV1 <= ${Number.isFinite(sv1Ve) && sv1Ve > 0 ? Math.round(sv1Ve) : "--"} L/min, Rf <= ${Number.isFinite(sv1Rf) && sv1Rf > 0 ? Math.round(sv1Rf) : "--"} rpm`
+    : "";
+  const sv2Tag = hasSv2
+    ? `VE_SV2 <= ${Number.isFinite(sv2Ve) && sv2Ve > 0 ? Math.round(sv2Ve) : "--"} L/min, Rf <= ${Number.isFinite(sv2Rf) && sv2Rf > 0 ? Math.round(sv2Rf) : "--"} rpm`
+    : "";
+  return { sv1Tag, sv2Tag };
+}
+
+/**
+ * Parse une durée Intervals.icu (`1h30m`, `15m`, `1m50s`, `30s`) en secondes.
+ */
+function parseIcuStepDurationSec(line) {
+  const m = String(line).match(/\b(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?\b(?=\s+(?:\d|ramp|Pace|$))/i);
+  if (!m) return 0;
+  const h = Number(m[1] || 0);
+  const min = Number(m[2] || 0);
+  const sec = Number(m[3] || 0);
+  if (h === 0 && min === 0 && sec === 0) {
+    const tokens = String(line).match(/\b(\d+h\d+m|\d+h|\d+m\d+s|\d+m|\d+s)\b/g);
+    if (!tokens || !tokens.length) return 0;
+    const tok = tokens[tokens.length - 1];
+    const mh = tok.match(/(\d+)h/);
+    const mm = tok.match(/(\d+)m/);
+    const ms = tok.match(/(\d+)s/);
+    return (mh ? Number(mh[1]) * 3600 : 0) + (mm ? Number(mm[1]) * 60 : 0) + (ms ? Number(ms[1]) : 0);
+  }
+  return h * 3600 + min * 60 + sec;
+}
+
+function parseIcuLineDurationAndPct(line) {
+  const tokens = String(line).match(/\b(\d+h\d+m|\d+h|\d+m\d+s|\d+m|\d+s)\b/g) ?? [];
+  let durationSec = 0;
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    const tok = tokens[i];
+    // Ignorer un suffixe "30s" suivi de rien si c'est dans une parenthèse avant ? Prendre le dernier token durée avant % ou Pace ou fin
+    const mh = tok.match(/(\d+)h/);
+    const mm = tok.match(/(\d+)m/);
+    const ms = tok.match(/(\d+)s/);
+    const sec = (mh ? Number(mh[1]) * 3600 : 0) + (mm ? Number(mm[1]) * 60 : 0) + (ms ? Number(ms[1]) : 0);
+    if (sec > 0) {
+      durationSec = sec;
+      break;
+    }
+  }
+  let pct = 65;
+  const pctRange = String(line).match(/(\d{2,3})-(\d{2,3})%/);
+  const pctSingle = String(line).match(/\b(\d{2,3})%/);
+  if (pctRange) {
+    pct = (Number(pctRange[1]) + Number(pctRange[2])) / 2;
+  } else if (pctSingle) {
+    pct = Number(pctSingle[1]);
+  }
+  return { durationSec, pct };
+}
+
+/**
+ * Convertit les lignes Intervals.icu en segments `{ durationSec, watts }` pour simulation W'.
+ */
+export function parseIcuLinesToSegments(lines, ftpW = 250) {
+  const safeFtp = Math.max(80, Number(ftpW) || 250);
+  const segments = [];
+  let currentReps = 1;
+  let blockSteps = [];
+
+  const flushBlock = () => {
+    if (blockSteps.length === 0) return;
+    for (let r = 0; r < currentReps; r++) {
+      for (const st of blockSteps) {
+        segments.push(st);
+      }
+    }
+    blockSteps = [];
+    currentReps = 1;
+  };
+
+  for (const rawLine of Array.isArray(lines) ? lines : []) {
+    const line = String(rawLine ?? "").trim();
+    if (!line) {
+      flushBlock();
+      continue;
+    }
+    if (/^(Warmup|Cooldown)/i.test(line)) {
+      flushBlock();
+      currentReps = 1;
+      continue;
+    }
+    const mainMatch = line.match(/^Main set(?:\s+(\d+)x)?/i);
+    if (mainMatch) {
+      flushBlock();
+      currentReps = mainMatch[1] ? Math.max(1, Number(mainMatch[1])) : 1;
+      continue;
+    }
+    if (line.startsWith("- ")) {
+      const { durationSec, pct } = parseIcuLineDurationAndPct(line);
+      if (durationSec > 0) {
+        blockSteps.push({
+          durationSec,
+          watts: Math.round((pct / 100) * safeFtp),
+        });
+      }
+    }
+  }
+  flushBlock();
+  return segments;
+}
+
+/**
+ * Simulation mathématique CP / W' Balance selon la formule intégrale exacte de Skiba/Townsend.
+ * - P > CP : W'bal(t+dt) = W'bal(t) - (P - CP) * dt
+ * - P < CP : W'bal(t+dt) = W' - (W' - W'bal(t)) * exp(-(CP - P) * dt / W')
+ */
+export function simulateWorkoutWPrimeBalance({
+  segments = [],
+  cpW = 250,
+  wPrimeJ = 18000,
+} = {}) {
+  const safeCp = Math.max(50, Number(cpW) || 250);
+  const safeWp = Math.max(2000, Number(wPrimeJ) || 18000);
+
+  let wBal = safeWp;
+  let minBalanceJ = safeWp;
+
+  for (const seg of Array.isArray(segments) ? segments : []) {
+    const dur = Math.max(0, Number(seg?.durationSec) || 0);
+    const watts = Math.max(0, Number(seg?.watts) || 0);
+    if (dur <= 0) continue;
+
+    if (watts > safeCp) {
+      wBal = wBal - (watts - safeCp) * dur;
+      if (wBal < minBalanceJ) minBalanceJ = wBal;
+    } else if (watts < safeCp) {
+      wBal = safeWp - (safeWp - wBal) * Math.exp(-((safeCp - watts) * dur) / safeWp);
+      if (wBal < minBalanceJ) minBalanceJ = wBal;
+    }
+  }
+
+  return {
+    cpW: safeCp,
+    wPrimeJ: safeWp,
+    finalBalanceJ: Math.round(wBal),
+    minBalanceJ: Math.round(minBalanceJ),
+    minBalancePct: Math.round((minBalanceJ / safeWp) * 1000) / 10,
+  };
+}
+
+function formatSecondsToken(sec) {
+  const s = Math.max(5, Math.round(sec));
+  if (s < 60) return `${s}s`;
+  if (s % 60 === 0) return formatIcuDuration(s / 60);
+  return `${Math.floor(s / 60)}m${s % 60}s`;
+}
+
+/**
+ * Garde-fou Skiba : si minWPrimeBalancePct < 5 %, allonge la récupération ou
+ * réduit de 2-4 % la cible supra-CP jusqu'à obtenir minWPrimeBalancePct >= 8 %.
+ */
+function enforceWPrimeGuardrail({ lines, ftpW, cpW, wPrimeJ }) {
+  let workingLines = [...lines];
+  let segments = parseIcuLinesToSegments(workingLines, ftpW);
+  let sim = simulateWorkoutWPrimeBalance({ segments, cpW, wPrimeJ });
+  if (sim.minBalancePct >= 5.0) {
+    return { lines: workingLines, sim, autoAdjusted: false, addedMinutes: 0 };
+  }
+
+  let autoAdjusted = true;
+  let totalAddedSec = 0;
+
+  for (let iter = 0; iter < 14 && sim.minBalancePct < 8.0; iter++) {
+    let inMainNx = false;
+    let currentReps = 1;
+    let modifiedStep = false;
+
+    workingLines = workingLines.map((line) => {
+      const mMain = line.match(/^Main set\s+(\d+)x/i);
+      if (mMain) {
+        inMainNx = true;
+        currentReps = Number(mMain[1]);
+        return line;
+      }
+      if (/^(Warmup|Cooldown)/i.test(line) || line.trim() === "") {
+        inMainNx = false;
+        currentReps = 1;
+        return line;
+      }
+
+      if (inMainNx && line.startsWith("- ")) {
+        // 1. Allonger les récupérations (les 5 premières itérations)
+        if (iter < 6 && /Recup|Contre-effort/i.test(line)) {
+          const { durationSec } = parseIcuLineDurationAndPct(line);
+          if (durationSec > 0) {
+            const addSec = durationSec < 90 ? 15 : 60;
+            const newTok = formatSecondsToken(durationSec + addSec);
+            const updated = line.replace(
+              /\b(\d+h\d+m|\d+h|\d+m\d+s|\d+m|\d+s)\b(?=\s+(?:\d|ramp|Pace|$))/,
+              newTok
+            );
+            if (updated !== line) {
+              totalAddedSec += addSec * currentReps;
+              modifiedStep = true;
+              return updated;
+            }
+          }
+        }
+        // 2. Réduire de 3 % les cibles supra-CP (> 100%)
+        if (iter >= 3) {
+          const updated = line.replace(/(\d{2,3})(?:-(\d{2,3}))?%/g, (full, p1, p2) => {
+            const v1 = Number(p1);
+            const v2 = p2 ? Number(p2) : null;
+            if (v1 > 100 || (v2 !== null && v2 > 100)) {
+              const n1 = Math.max(95, Math.round(v1 * 0.97));
+              if (v2 !== null) {
+                const n2 = Math.max(n1 + 2, Math.round(v2 * 0.97));
+                return `${n1}-${n2}%`;
+              }
+              return `${n1}%`;
+            }
+            return full;
+          });
+          if (updated !== line) {
+            modifiedStep = true;
+            return updated;
+          }
+        }
+      }
+      return line;
+    });
+
+    if (!modifiedStep && iter >= 6) break;
+    segments = parseIcuLinesToSegments(workingLines, ftpW);
+    sim = simulateWorkoutWPrimeBalance({ segments, cpW, wPrimeJ });
+  }
+
+  return {
+    lines: workingLines,
+    sim,
+    autoAdjusted,
+    addedMinutes: Math.round(totalAddedSec / 60),
+  };
+}
+
+/**
  * Compile un des 10 archétypes paramétrables vers un objet séance prêt pour
  * l'affichage UI et l'export Intervals.icu.
  * @param {string} archetypeOrAlias
@@ -288,6 +569,11 @@ function computeTargetPreloadSplit({
  * @param {"fresh" | "fatigued_kj"} [params.placementMode="fresh"]
  * @param {number} [params.preloadKjTarget=2000]
  * @param {"steady_tte" | "climbing_torque" | "stochastic_surges" | "all_round"} [params.effortSignature="all_round"]
+ * @param {number} [params.progressionLevel=5.0]
+ * @param {number} [params.lateRideDecayFactor=1.0]
+ * @param {Record<string, any> | null} [params.ventilatoryThresholds=null]
+ * @param {number | null} [params.cpW=null]
+ * @param {number | null} [params.wPrimeJ=null]
  * @param {Record<string, any>} [params.athleteProfile={}]
  * @param {Record<string, string>} [params.sisterAppUrls=DEFAULT_SISTER_APP_URLS]
  * @param {Record<string, unknown> | null} [params.telemetryMeta=null]
@@ -315,6 +601,18 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
   );
   const effortSignature = normalizeEffortSignature(params.effortSignature);
 
+  const rawProg = Number(params.progressionLevel);
+  const hasExplicitProgression = Number.isFinite(rawProg) && rawProg > 0;
+  const progressionLevel = clip(
+    hasExplicitProgression ? Math.round(rawProg * 10) / 10 : 5.0,
+    1.0,
+    10.0
+  );
+  const rawDecay = Number(params.lateRideDecayFactor);
+  const lateRideDecayFactor =
+    Number.isFinite(rawDecay) && rawDecay > 0 ? clip(rawDecay, 0.88, 1.0) : 1.0;
+  const vtInfo = resolveVentilatoryInfo(params.ventilatoryThresholds);
+
   let name = meta.label;
   const rawDur = Number(params.durationMin);
   let durationMin = clip(
@@ -337,11 +635,24 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
     case "ENDURANCE_SV1": {
       const mainMin = Math.max(20, durationMin - 15);
       const isRun = sport === "Run" || sport === "Walk";
+      const lvLow =
+        hasExplicitProgression && progressionLevel < 3.5
+          ? Math.max(50, zones.sv1Low - 3)
+          : hasExplicitProgression && progressionLevel >= 7.0
+            ? Math.min(zones.sv1High - 4, zones.sv1Low + 3)
+            : zones.sv1Low;
+      const lvHigh =
+        hasExplicitProgression && progressionLevel < 3.5
+          ? Math.max(lvLow + 5, zones.sv1High - 3)
+          : zones.sv1High;
+      const lvTag = hasExplicitProgression ? ` · Lv ${progressionLevel.toFixed(1)}` : "";
       name = isRun
-        ? `Endurance Fondamentale SV1 (${durationMin}m)`
-        : `Endurance SV1 Vélo (${durationMin}m)`;
+        ? `Endurance Fondamentale SV1 (${durationMin}m)${lvTag}`
+        : `Endurance SV1 Vélo (${durationMin}m)${lvTag}`;
       cues = [
-        "Respiration nasale stricte (Rf < 30 rpm TymeWear).",
+        vtInfo?.sv1Tag
+          ? `Respiration nasale stricte (${vtInfo.sv1Tag} TymeWear).`
+          : "Respiration nasale stricte (Rf < 30 rpm TymeWear).",
         "Capteur cardiaque ECG TymeWear <= FC_SV1 - 3 bpm, DFA a1 > 0.75.",
       ];
       lines = isRun
@@ -360,7 +671,7 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
             "- Echauffement progressif 10m ramp 50-65% 88rpm",
             "",
             "Main set",
-            `- Endurance SV1 (DFA a1 > 0.75, Rf < 30 rpm TymeWear) ${formatIcuDuration(mainMin)} ${zones.sv1Low}-${zones.sv1High}% 88-94rpm`,
+            `- Endurance SV1 (DFA a1 > 0.75${vtInfo?.sv1Tag ? `, ${vtInfo.sv1Tag}` : ", Rf < 30 rpm TymeWear"}) ${formatIcuDuration(mainMin)} ${lvLow}-${lvHigh}% ${progressionLevel >= 7.0 ? "90-95rpm" : "88-94rpm"}`,
             "",
             "Cooldown",
             "- Retour au calme 5m ramp 60-45% 85rpm",
@@ -375,7 +686,7 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
       const isTorque = effortSignature === "climbing_torque";
       const isSurges = effortSignature === "stochastic_surges";
 
-      if (targetDur <= 85 && effortSignature === "all_round") {
+      if (targetDur <= 85 && effortSignature === "all_round" && !hasExplicitProgression) {
         const reps = clip(Math.round(Number(params.reps) || 3), 2, 5);
         const workMin = clip(Math.round((targetDur - 25 - (reps - 1) * 5) / reps), 8, 20);
         durationMin = 25 + reps * workMin + Math.max(0, reps - 1) * 5;
@@ -396,22 +707,53 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
           "- Retour au calme 10m ramp 62-45% 85rpm",
         ];
       } else {
-        const reps = isSteady
-          ? targetDur >= 100
-            ? 2
-            : 1
-          : isSurges
-            ? targetDur >= 110
-              ? 4
-              : 3
-            : clip(Math.round(Number(params.reps) || (targetDur >= 150 ? 4 : 3)), 2, 4);
-        const workMin = isSteady
-          ? targetDur >= 100
-            ? 30
-            : 40
-          : isSurges
-            ? 4
-            : clip(Math.round(Number(params.workMin) || 15), 10, 20);
+        let reps;
+        let workMin;
+        if (params.reps || params.workMin) {
+          reps = clip(Math.round(Number(params.reps) || (targetDur >= 150 ? 4 : 3)), 1, 5);
+          workMin = clip(Math.round(Number(params.workMin) || 15), 8, 55);
+        } else if (isSurges) {
+          reps = progressionLevel < 4.0 ? 3 : progressionLevel < 7.5 ? (targetDur >= 110 ? 4 : 3) : 5;
+          workMin = 4;
+        } else if (isSteady) {
+          if (progressionLevel < 3.0) {
+            reps = 3;
+            workMin = 12;
+          } else if (progressionLevel < 5.0) {
+            reps = 2;
+            workMin = 20;
+          } else if (progressionLevel < 7.0) {
+            reps = targetDur >= 100 ? 2 : 1;
+            workMin = targetDur >= 100 ? 30 : 40;
+          } else if (progressionLevel < 8.5) {
+            reps = 2;
+            workMin = targetDur >= 110 ? 35 : 25;
+          } else {
+            reps = targetDur >= 120 ? 2 : 1;
+            workMin = targetDur >= 120 ? 40 : 45;
+          }
+        } else if (hasExplicitProgression) {
+          if (progressionLevel < 3.0) {
+            reps = 2;
+            workMin = 12;
+          } else if (progressionLevel < 5.0) {
+            reps = 3;
+            workMin = 12;
+          } else if (progressionLevel < 7.0) {
+            reps = targetDur >= 150 ? 4 : 3;
+            workMin = 15;
+          } else if (progressionLevel < 8.5) {
+            reps = 4;
+            workMin = 16;
+          } else {
+            reps = 4;
+            workMin = 20;
+          }
+        } else {
+          reps = targetDur >= 150 ? 4 : 3;
+          workMin = 15;
+        }
+
         const recupMin = isSteady ? (reps > 1 ? 5 : 0) : isSurges ? 4 : 5;
         const blockMin = isSurges
           ? reps * 8
@@ -423,6 +765,11 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
         if (isFatigued) {
           effectivePlacementMode = "fatigued_kj";
         }
+        const activeDecay =
+          effectivePlacementMode === "fatigued_kj" && lateRideDecayFactor < 0.99
+            ? lateRideDecayFactor
+            : 1.0;
+
         const fatiguedSplit = isFatigued
           ? computeTargetPreloadSplit({
               availableEnduranceMin: extraSv1,
@@ -442,32 +789,36 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
         estimatedIf = Number(
           clip(
             Math.sqrt(
-              (intensityMin * (isSurges ? 0.96 : 0.88) * (isSurges ? 0.96 : 0.88) +
+              (intensityMin * (isSurges ? 0.96 : 0.88) * activeDecay * (isSurges ? 0.96 : 0.88) * activeDecay +
                 (durationMin - intensityMin) * 0.68 * 0.68) /
                 durationMin
             ),
-            0.68,
+            0.66,
             0.90
           ).toFixed(2)
         );
 
         const cadenceSpec = isTorque ? "65rpm" : "88-92rpm";
+        const decayTag =
+          activeDecay < 0.99
+            ? ` (Vekta ${Math.round(activeDecay * 100)}%)`
+            : "";
         const mainLines = isSurges
           ? [
               `Main set ${reps}x`,
-              "- Over-Under Tempo soutenu 3m 94% 90rpm",
-              "- Relance seuil course 1m 108% 95rpm",
+              `- Over-Under Tempo soutenu${decayTag} 3m ${formatSinglePct(94, activeDecay)} 90rpm`,
+              `- Relance seuil course 1m ${formatSinglePct(108, activeDecay)} 95rpm`,
               "- Recup active Z1 4m 58% 85rpm",
             ]
           : isSteady
             ? [
                 `Main set ${reps > 1 ? `${reps}x` : ""}`.trim(),
-                `- Tempo TTE continu ${workMin}m 88-91% ${cadenceSpec}`,
+                `- Tempo TTE continu${decayTag} ${workMin}m ${formatPctRange(88, 91, activeDecay)} ${cadenceSpec}`,
                 ...(recupMin > 0 ? [`- Recup active Z1 ${recupMin}m 55-62% 85rpm`] : []),
               ]
             : [
                 `Main set ${reps}x`,
-                `- ${isTorque ? "Tempo couple col (65rpm)" : "Tempo/SweetSpot durabilite"} ${workMin}m 84-92% ${cadenceSpec}`,
+                `- ${isTorque ? "Tempo couple col (65rpm)" : "Tempo/SweetSpot durabilite"}${decayTag} ${workMin}m ${formatPctRange(84, 92, activeDecay)} ${cadenceSpec}`,
                 "- Recup active Z1 5m 55-62% 85rpm",
               ];
 
@@ -491,13 +842,21 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
             ? "Couple sous-maximal col à 65 rpm : maintien bassin stable sans tirage lombaire."
             : "Surveiller dérive Pa:Hr < 5 % et stabilité Rf/VT TymeWear sur la fin de sortie.",
         ];
+        if (activeDecay < 0.99) {
+          cues.push(
+            `Calibration Vekta late-ride ${Math.round(activeDecay * 100)}% (-${Math.round((1 - activeDecay) * 100)} % watts fin de sortie).`
+          );
+        }
+        if (vtInfo?.sv1Tag || vtInfo?.sv2Tag) {
+          cues.push(`Repères TymeWear : ${[vtInfo.sv1Tag, vtInfo.sv2Tag].filter(Boolean).join(" | ")}.`);
+        }
         lines = [
           "Warmup",
           "- Echauffement progressif 15m ramp 50-72% 90rpm",
           ...(preSv1 > 0
             ? [
                 isFatigued
-                  ? `- Pre-charge aerobie SV1 (~${preloadKjEstimated} kJ accumules, 85 g/h glucides) ${formatIcuDuration(preSv1)} 62-72% 88-92rpm`
+                  ? `- Pre-charge aerobie SV1 (~${preloadKjEstimated} kJ accumules, 85 g/h glucides${vtInfo?.sv1Tag ? `, ${vtInfo.sv1Tag}` : ""}) ${formatIcuDuration(preSv1)} 62-72% 88-92rpm`
                   : `- Endurance aerobie SV1 pre-bloc ${formatIcuDuration(preSv1)} ${zones.sv1Low}-${zones.sv1High}% 88-92rpm`,
               ]
             : []),
@@ -526,14 +885,16 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
       const isTorque = effortSignature === "climbing_torque";
       const isSurges = effortSignature === "stochastic_surges";
 
-      if (targetDur <= 85 && effortSignature === "all_round") {
+      if (targetDur <= 85 && effortSignature === "all_round" && !hasExplicitProgression) {
         const reps = clip(Math.round(Number(params.reps) || 4), 2, 6);
         const workMin = clip(Math.round((targetDur - 30 - reps * 4) / reps), 5, 12);
         durationMin = 30 + reps * (workMin + 4);
         name = `Seuil Croisé SV2 ${reps}x${workMin}m`;
         cues = [
           "Point de bascule SV2 (DFA a1 ~ 0.45-0.55).",
-          "Réduire la consigne de 5-10 W si hyperventilation précoce VE/VCO2.",
+          vtInfo?.sv2Tag
+            ? `Cible TymeWear : ${vtInfo.sv2Tag}. Réduire de 5-10 W si hyperventilation précoce.`
+            : "Réduire la consigne de 5-10 W si hyperventilation précoce VE/VCO2.",
         ];
         lines = isRun
           ? [
@@ -563,21 +924,54 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
               "- Retour au calme 10m ramp 60-45% 85rpm",
             ];
       } else {
-        const reps = isSteady
-          ? clip(Math.round(Number(params.reps) || 2), 2, 3)
-          : isSurges
-            ? targetDur >= 110
-              ? 4
-              : 3
-            : clip(Math.round(Number(params.reps) || 3), 2, 4);
-        const workMin = isSteady
-          ? targetDur >= 120 && reps === 2
-            ? 20
-            : 15
-          : isSurges
-            ? 4
-            : clip(Math.round(Number(params.workMin) || (targetDur >= 150 ? 15 : 10)), 8, 15);
-        const recupMin = isSteady ? 5 : 4;
+        let reps;
+        let workMin;
+        if (params.reps || params.workMin) {
+          reps = clip(Math.round(Number(params.reps) || 3), 1, 6);
+          workMin = clip(Math.round(Number(params.workMin) || (targetDur >= 150 ? 15 : 10)), 6, 45);
+        } else if (isSurges) {
+          reps = progressionLevel < 4.0 ? 3 : progressionLevel < 7.5 ? (targetDur >= 110 ? 4 : 3) : 5;
+          workMin = 4;
+        } else if (isSteady) {
+          if (progressionLevel < 3.0) {
+            reps = 4;
+            workMin = 8;
+          } else if (progressionLevel < 5.0) {
+            reps = 3;
+            workMin = 12;
+          } else if (progressionLevel < 7.0) {
+            reps = 2;
+            workMin = targetDur >= 100 ? 20 : 15;
+          } else if (progressionLevel < 8.5) {
+            reps = progressionLevel >= 7.8 && targetDur >= 140 ? 3 : 2;
+            workMin = reps === 3 ? 18 : 25;
+          } else {
+            reps = targetDur >= 110 ? 2 : 1;
+            workMin = targetDur >= 110 ? 30 : 45;
+          }
+        } else if (hasExplicitProgression) {
+          if (progressionLevel < 3.0) {
+            reps = 3;
+            workMin = 8;
+          } else if (progressionLevel < 5.0) {
+            reps = 3;
+            workMin = 10;
+          } else if (progressionLevel < 7.0) {
+            reps = 3;
+            workMin = targetDur >= 150 ? 15 : 12;
+          } else if (progressionLevel < 8.5) {
+            reps = 4;
+            workMin = 14;
+          } else {
+            reps = 4;
+            workMin = 16;
+          }
+        } else {
+          reps = 3;
+          workMin = targetDur >= 150 ? 15 : 10;
+        }
+
+        const recupMin = isSteady ? (reps > 1 ? 5 : 0) : 4;
         const blockMin = isSurges ? reps * 8 : reps * (workMin + recupMin);
         const warmupBaseMin = 20; // 15m + 1m + 4m
         const cooldownMin = isFatigued ? 12 : 10;
@@ -587,6 +981,11 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
         if (isFatigued) {
           effectivePlacementMode = "fatigued_kj";
         }
+        const activeDecay =
+          effectivePlacementMode === "fatigued_kj" && lateRideDecayFactor < 0.99
+            ? lateRideDecayFactor
+            : 1.0;
+
         const fatiguedSplit = isFatigued
           ? computeTargetPreloadSplit({
               availableEnduranceMin: extraSv1,
@@ -606,34 +1005,41 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
         estimatedIf = Number(
           clip(
             Math.sqrt(
-              (intensityMin * (isSurges ? 0.99 : 0.95) * (isSurges ? 0.99 : 0.95) +
+              (intensityMin * (isSurges ? 0.99 : 0.95) * activeDecay * (isSurges ? 0.99 : 0.95) * activeDecay +
                 (durationMin - intensityMin) * 0.68 * 0.68) /
                 durationMin
             ),
-            0.68,
+            0.66,
             0.92
           ).toFixed(2)
         );
 
         const cadenceSpec = isTorque ? "65rpm" : "90rpm";
-        const sv2PctRange = isSteady ? "98-100%" : `${zones.sv2Low}-${zones.sv2High}%`;
+        const decayTag =
+          activeDecay < 0.99
+            ? ` (Vekta ${Math.round(activeDecay * 100)}%)`
+            : "";
+        const sv2RangeStr = isSteady
+          ? formatPctRange(98, 100, activeDecay)
+          : formatPctRange(zones.sv2Low, zones.sv2High, activeDecay);
+
         const mainLines = isRun
           ? [
               `Main set ${reps}x`,
               `- Seuil SV2 (a1 ~ 0.50) ${workMin}m 96-102% Pace`,
-              `- Recup Z1 ${recupMin}m 68% Pace`,
+              ...(recupMin > 0 ? [`- Recup Z1 ${recupMin}m 68% Pace`] : []),
             ]
           : isSurges
             ? [
                 `Main set ${reps}x`,
-                "- Over-Under seuil 3m 94% 92rpm",
-                "- Surge attaque course 1m 108% 98rpm",
+                `- Over-Under seuil${decayTag} 3m ${formatSinglePct(94, activeDecay)} 92rpm`,
+                `- Surge attaque course 1m ${formatSinglePct(108, activeDecay)} 98rpm`,
                 `- Contre-effort Z1 ${recupMin}m 52-58% 85rpm`,
               ]
             : [
-                `Main set ${reps}x`,
-                `- ${isTorque ? "Seuil couple col SV2 (65rpm, couple sous-maximal ascension)" : isSteady ? "Seuil TTE SV2 continu (DFA a1 ~ 0.50)" : "Seuil SV2 (cible DFA a1 ~ 0.50, veille TymeWear Rf/VT)"} ${workMin}m ${sv2PctRange} ${cadenceSpec}`,
-                `- Contre-effort Z1 ${recupMin}m 52-58% 85rpm`,
+                `Main set ${reps > 1 ? `${reps}x` : ""}`.trim(),
+                `- ${isTorque ? "Seuil couple col SV2 (65rpm, couple sous-maximal ascension)" : isSteady ? "Seuil TTE SV2 continu (DFA a1 ~ 0.50)" : "Seuil SV2 (cible DFA a1 ~ 0.50, veille TymeWear Rf/VT)"}${decayTag}${vtInfo?.sv2Tag ? ` [${vtInfo.sv2Tag}]` : ""} ${workMin}m ${sv2RangeStr} ${cadenceSpec}`,
+                ...(recupMin > 0 ? [`- Contre-effort Z1 ${recupMin}m 52-58% 85rpm`] : []),
               ];
 
         const baseTitle = isSurges
@@ -656,6 +1062,14 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
             ? "Couple sous-maximal col 65 rpm : poussée régulière assis en côte."
             : "Réduire la consigne de 5-10 W si hyperventilation précoce VE/VCO2.",
         ];
+        if (activeDecay < 0.99) {
+          cues.push(
+            `Calibration Vekta late-ride ${Math.round(activeDecay * 100)}% (-${Math.round((1 - activeDecay) * 100)} % watts fin de sortie).`
+          );
+        }
+        if (vtInfo?.sv2Tag) {
+          cues.push(`Repères TymeWear : ${[vtInfo.sv1Tag, vtInfo.sv2Tag].filter(Boolean).join(" | ")}.`);
+        }
         lines = isRun
           ? [
               "Warmup",
@@ -684,7 +1098,7 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
               ...(preSv1 > 0
                 ? [
                     isFatigued
-                      ? `- Pre-charge aerobie SV1 (~${preloadKjEstimated} kJ accumules, 85 g/h glucides) ${formatIcuDuration(preSv1)} 62-72% 88-92rpm`
+                      ? `- Pre-charge aerobie SV1 (~${preloadKjEstimated} kJ accumules, 85 g/h glucides${vtInfo?.sv1Tag ? `, ${vtInfo.sv1Tag}` : ""}) ${formatIcuDuration(preSv1)} 62-72% 88-92rpm`
                       : `- Endurance SV1 pre-seuil ${formatIcuDuration(preSv1)} ${zones.sv1Low}-${zones.sv1High}% 88-92rpm`,
                   ]
                 : []),
@@ -713,14 +1127,34 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
       const isSurges = effortSignature === "stochastic_surges";
       const isTorque = effortSignature === "climbing_torque";
       const isFatigued = requestedPlacement === "fatigued_kj" && durationMin >= 110;
-      const surgeSeries = isSurges && durationMin >= 150 ? 3 : 2;
-      const baseCoreMin = isSurges
-        ? surgeSeries === 3
-          ? 67
-          : 53
-        : isTabata
-          ? 43
-          : 47;
+
+      const seriesCount =
+        hasExplicitProgression && progressionLevel >= 7.0
+          ? 3
+          : isSurges && durationMin >= 150 && !hasExplicitProgression
+            ? 3
+            : 2;
+      const repsPerSeries = hasExplicitProgression
+        ? progressionLevel < 3.0
+          ? 8
+          : progressionLevel < 5.0
+            ? 10
+            : progressionLevel < 7.0
+              ? isSurges
+                ? 12
+                : 10
+              : progressionLevel < 8.5
+                ? isSurges
+                  ? 12
+                  : 10
+                : 12
+        : isSurges
+          ? 12
+          : 8;
+
+      const stepSec = isTabata ? 30 : 45;
+      const seriesWorkMin = Math.round((repsPerSeries * stepSec) / 60);
+      const baseCoreMin = 20 + seriesCount * seriesWorkMin + (seriesCount - 1) * 5 + 10;
       durationMin = Math.max(isTabata ? 35 : 45, durationMin);
       const cooldownMin = isFatigued ? 12 : 10;
       const extraSv1 =
@@ -731,6 +1165,11 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
       if (isFatigued) {
         effectivePlacementMode = "fatigued_kj";
       }
+      const activeDecay =
+        effectivePlacementMode === "fatigued_kj" && lateRideDecayFactor < 0.99
+          ? lateRideDecayFactor
+          : 1.0;
+
       const fatiguedSplit = isFatigued
         ? computeTargetPreloadSplit({
             availableEnduranceMin: extraSv1,
@@ -745,24 +1184,29 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
         preloadKjEstimated = fatiguedSplit.preloadKjEstimated;
       }
 
-      if (extraSv1 > 0 || isSurges) {
-        const redZoneMin = isSurges ? surgeSeries * 6 : isTabata ? 6 : 8;
+      const redZoneMin = Math.round((seriesCount * repsPerSeries * (isTabata ? 20 : 30)) / 60);
+      if (extraSv1 > 0 || isSurges || hasExplicitProgression) {
         estimatedIf = Number(
           clip(
             Math.sqrt(
-              (redZoneMin * 1.15 * 1.15 +
-                (durationMin - redZoneMin) * 0.68 * 0.68) /
+              (redZoneMin * 1.15 * activeDecay * 1.15 * activeDecay +
+                Math.max(1, durationMin - redZoneMin) * 0.68 * 0.68) /
                 durationMin
             ),
             0.68,
-            0.92
+            0.94
           ).toFixed(2)
         );
       }
 
+      const decayTag =
+        activeDecay < 0.99
+          ? ` (Vekta ${Math.round(activeDecay * 100)}%)`
+          : "";
+
       if (isSurges) {
         const cadVo2 = isTorque ? "65rpm" : "98rpm";
-        const baseName = `VO2max Laursen 30/15 (${surgeSeries}x12x)`;
+        const baseName = `VO2max Laursen 30/15 (${seriesCount}x${repsPerSeries}x)`;
         name = isFatigued
           ? `${baseName} · Durabilité post-${preloadKjEstimated} kJ (${formatIcuDuration(durationMin)})`
           : extraSv1 > 0
@@ -772,16 +1216,23 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
           isFatigued
             ? `Durabilité post-${preloadKjEstimated} kJ : intermittent Laursen 30/15 en fin de sortie, veille ECG TymeWear & 85 g/h.`
             : "Intermittent Laursen 30/15 à 122 % FTP pour maximiser temps à VO2max.",
-          "Surveiller VE/Rf TymeWear sans dérive posturale.",
+          vtInfo?.sv2Tag
+            ? `Surveiller VE/Rf TymeWear (${vtInfo.sv2Tag}) sans dérive posturale.`
+            : "Surveiller VE/Rf TymeWear sans dérive posturale.",
         ];
+        if (activeDecay < 0.99) {
+          cues.push(
+            `Calibration Vekta late-ride ${Math.round(activeDecay * 100)}% (-${Math.round((1 - activeDecay) * 100)} % watts fin de sortie).`
+          );
+        }
         const seriesBlocks = [];
-        for (let s = 1; s <= surgeSeries; s++) {
+        for (let s = 1; s <= seriesCount; s++) {
           if (s > 1) {
             seriesBlocks.push("Main set", "- Recup inter-bloc 5m 50% 85rpm", "");
           }
           seriesBlocks.push(
-            "Main set 12x",
-            `- VO2max Laursen 30/15 Bloc ${s} 30s 122% ${cadVo2}`,
+            `Main set ${repsPerSeries}x`,
+            `- VO2max Laursen 30/15 Bloc ${s}${decayTag} 30s ${formatSinglePct(122, activeDecay)} ${cadVo2}`,
             "- Recup active 15s 55% 85rpm",
             ""
           );
@@ -812,6 +1263,18 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
         ];
       } else if (isTabata) {
         const cadTabata = isTorque ? "65rpm" : "105rpm";
+        const seriesBlocks = [];
+        for (let s = 1; s <= seriesCount; s++) {
+          if (s > 1) {
+            seriesBlocks.push("Main set", "- Recup inter-bloc 5m 50% 85rpm", "");
+          }
+          seriesBlocks.push(
+            `Main set ${repsPerSeries}x`,
+            `- Tabata VO2max (puissance/cadence pures)${s > 1 ? ` Bloc ${s}` : ""}${decayTag} 20s ${formatPctRange(130, 150, activeDecay)} ${cadTabata}`,
+            "- Recup legere 10s 40% 80rpm",
+            ""
+          );
+        }
         name = isFatigued
           ? `Tabata / VO2max · Durabilité post-${preloadKjEstimated} kJ (${formatIcuDuration(durationMin)})`
           : extraSv1 > 0
@@ -822,7 +1285,7 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
             ? `Durabilité post-${preloadKjEstimated} kJ : contrôle dérive ECG TymeWear & glucides 85 g/h dès la 1re heure.`
             : "Efforts < 3 min : piloter exclusivement à la puissance (% FTP) et cadence.",
           extraSv1 > 0
-            ? "Volume rouge >SV2 borné (~5m20s effectives), entouré d'endurance SV1 (durabilité)."
+            ? `Volume rouge >SV2 borné (~${redZoneMin} min effectives), entouré d'endurance SV1 (durabilité).`
             : "Lancer l'automate chrono via tabatapro-pwa.",
         ];
         lines = [
@@ -838,17 +1301,7 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
           "- Deblocage 2m 95% 95rpm",
           "- Recup 3m 52% 85rpm",
           "",
-          "Main set 8x",
-          `- Tabata VO2max (puissance/cadence pures) 20s 130-150% ${cadTabata}`,
-          "- Recup legere 10s 40% 80rpm",
-          "",
-          "Main set",
-          "- Recup inter-bloc 5m 50% 85rpm",
-          "",
-          "Main set 8x",
-          `- Tabata VO2max Bloc 2 20s 130-150% ${cadTabata}`,
-          "- Recup legere 10s 40% 80rpm",
-          "",
+          ...seriesBlocks,
           ...(postSv1 > 0
             ? [
                 "Main set",
@@ -861,19 +1314,37 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
         ];
       } else {
         const cadVo2 = isTorque ? "65rpm" : "98rpm";
+        const seriesBlocks = [];
+        for (let s = 1; s <= seriesCount; s++) {
+          if (s > 1) {
+            seriesBlocks.push("Main set", "- Recup inter-bloc 5m 50% 85rpm", "");
+          }
+          seriesBlocks.push(
+            `Main set ${repsPerSeries}x`,
+            `- VO2max 30/15 Bloc ${s}${decayTag} 30s ${formatPctRange(115, 125, activeDecay)} ${cadVo2}`,
+            "- Recup active 15s 50% 85rpm",
+            ""
+          );
+        }
+        const lvTag = hasExplicitProgression ? ` (${seriesCount}x${repsPerSeries}x · Lv ${progressionLevel.toFixed(1)})` : "";
         name = isFatigued
-          ? `VO2max 30/15 · Durabilité post-${preloadKjEstimated} kJ (${formatIcuDuration(durationMin)})`
+          ? `VO2max 30/15${lvTag} · Durabilité post-${preloadKjEstimated} kJ (${formatIcuDuration(durationMin)})`
           : extraSv1 > 0
-            ? `VO2max Intermittent 30/15 + SV1 (${formatIcuDuration(durationMin)})`
-            : "VO2max Intermittent 30/15 (Pôle Z3)";
+            ? `VO2max Intermittent 30/15${lvTag} + SV1 (${formatIcuDuration(durationMin)})`
+            : `VO2max Intermittent 30/15${lvTag} (Pôle Z3)`;
         cues = [
           isFatigued
             ? `Durabilité post-${preloadKjEstimated} kJ : bloc 30/15 en fin de sortie, contrôle ECG TymeWear & 85 g/h glucides.`
             : "Pôle Z3 Seiler (DFA a1 < 0.50), maintien cadence haute 95-100 rpm.",
           extraSv1 > 0
-            ? "Temps en zone rouge >SV2 borné à 8 min effectives, entouré d'endurance SV1."
+            ? `Temps en zone rouge >SV2 borné à ${redZoneMin} min effectives, entouré d'endurance SV1.`
             : "Surveiller VE/Rf TymeWear sans dérive posturale.",
         ];
+        if (activeDecay < 0.99) {
+          cues.push(
+            `Calibration Vekta late-ride ${Math.round(activeDecay * 100)}% (-${Math.round((1 - activeDecay) * 100)} % watts fin de sortie).`
+          );
+        }
         lines = [
           "Warmup",
           "- Echauffement progressif 15m ramp 50-75% 92rpm",
@@ -887,17 +1358,7 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
           "- Mise en action 2m 95% 95rpm",
           "- Recup 3m 52% 85rpm",
           "",
-          "Main set 8x",
-          `- VO2max 30/15 Bloc 1 30s 115-125% ${cadVo2}`,
-          "- Recup active 15s 50% 85rpm",
-          "",
-          "Main set",
-          "- Recup inter-bloc 5m 50% 85rpm",
-          "",
-          "Main set 8x",
-          `- VO2max 30/15 Bloc 2 30s 115-125% ${cadVo2}`,
-          "- Recup active 15s 50% 85rpm",
-          "",
+          ...seriesBlocks,
           ...(postSv1 > 0
             ? [
                 "Main set",
@@ -913,12 +1374,16 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
     }
 
     case "NEURO_SPRINT": {
-      const reps = clip(Math.round(Number(params.reps) || 6), 4, 8);
+      const defaultReps = hasExplicitProgression
+        ? clip(Math.round(4 + (progressionLevel - 1) * (4 / 9)), 4, 8)
+        : 6;
+      const reps = clip(Math.round(Number(params.reps) || defaultReps), 4, 8);
       const isFatigued = requestedPlacement === "fatigued_kj" && durationMin >= 110;
       const isTorque = effortSignature === "climbing_torque";
       const coreDur = 25 + reps * 4 + 10;
       if (isFatigued) {
         effectivePlacementMode = "fatigued_kj";
+        const activeDecay = lateRideDecayFactor < 0.99 ? lateRideDecayFactor : 1.0;
         const cooldownMin = 12;
         const availableEnduranceMin = Math.max(20, durationMin - 15 - (6 + reps * 4) - cooldownMin);
         const { preSv1, postSv1, preloadKjEstimated: estKj } = computeTargetPreloadSplit({
@@ -951,7 +1416,7 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
           "- Recup 1m50s 55% 85rpm",
           "",
           `Main set ${reps}x`,
-          `- ${isTorque ? "Sprint gros braquet couple max (depart 65rpm -> 95rpm)" : "Sprint maximal assis/danseuse"} 12s 160-220% ${isTorque ? "65rpm" : "110rpm"}`,
+          `- ${isTorque ? "Sprint gros braquet couple max (depart 65rpm -> 95rpm)" : "Sprint maximal assis/danseuse"} 12s ${formatPctRange(160, 220, activeDecay)} ${isTorque ? "65rpm" : "110rpm"}`,
           "- Recup complete Z1 4m 50% 85rpm",
           "",
           ...(postSv1 > 0
@@ -1002,8 +1467,22 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
       const isSurges = effortSignature === "stochastic_surges";
       const carbsGPerH = clip(Math.round(Number(params.carbsGPerH) || 85), 80, 90);
       const sugarRatio = params.sugarRatio === "2:1" ? "2:1" : "1:0.8";
-      const recallReps = durationMin >= 270 ? 4 : durationMin >= 150 ? 3 : 2;
-      const mainBlockDur = isSteady ? 30 : recallReps * 15;
+      const baseRecallReps = durationMin >= 270 ? 4 : durationMin >= 150 ? 3 : 2;
+      const recallReps = hasExplicitProgression && progressionLevel >= 7.5
+        ? Math.min(5, baseRecallReps + 1)
+        : baseRecallReps;
+      const recallWorkMin =
+        hasExplicitProgression && progressionLevel < 4.0
+          ? 4
+          : hasExplicitProgression && progressionLevel >= 7.5
+            ? 8
+            : 5;
+      const recallRestMin = 10;
+      const steadyBlockWorkMin =
+        hasExplicitProgression && progressionLevel >= 7.5 ? 35 : 25;
+      const mainBlockDur = isSteady
+        ? steadyBlockWorkMin + 5
+        : recallReps * (recallWorkMin + recallRestMin);
       const cooldownMin = isFatigued ? 12 : 10;
       const warmupMin = 15;
       const mainMin = Math.max(25, durationMin - warmupMin - cooldownMin - mainBlockDur);
@@ -1037,23 +1516,28 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
         preloadKjEstimated = split.preloadKjEstimated;
       }
 
+      const activeDecay =
+        effectivePlacementMode === "fatigued_kj" && lateRideDecayFactor < 0.99
+          ? lateRideDecayFactor
+          : 1.0;
+
       const cadenceRecall = isTorque ? "65rpm" : "85rpm";
       const endBlockLines = isSteady
         ? [
             "Main set",
-            `- Fin de sortie Tempo TTE continu sous fatigue (${carbsGPerH} g/h maintenus) 25m 84-88% ${isTorque ? "65rpm" : "88rpm"}`,
+            `- Fin de sortie Tempo TTE continu sous fatigue (${carbsGPerH} g/h maintenus) ${steadyBlockWorkMin}m ${formatPctRange(84, 88, activeDecay)} ${isTorque ? "65rpm" : "88rpm"}`,
             "- Retour Z1 metabolique 5m 60-66% 88rpm",
           ]
         : isSurges
           ? [
               `Main set ${recallReps}x`,
-              "- Rappel relance course Z2/Z4 (1m 105% + 4m 82%) 5m 82-105% 92rpm",
-              "- Retour Z1 metabolique 10m 62-68% 90rpm",
+              `- Rappel relance course Z2/Z4 (1m ${formatSinglePct(105, activeDecay)} + 4m ${formatSinglePct(82, activeDecay)}) ${recallWorkMin}m ${formatPctRange(82, 105, activeDecay)} 92rpm`,
+              `- Retour Z1 metabolique ${recallRestMin}m 62-68% 90rpm`,
             ]
           : [
               `Main set ${recallReps}x`,
-              `- Rappel ${isTorque ? "couple col 65rpm Z2 bas" : "cadence/couple Z2 bas (toutes les 45-60 min)"} 5m 78-84% ${cadenceRecall}`,
-              "- Retour Z1 metabolique 10m 62-68% 90rpm",
+              `- Rappel ${isTorque ? "couple col 65rpm Z2 bas" : "cadence/couple Z2 bas (toutes les 45-60 min)"} ${recallWorkMin}m ${formatPctRange(78, 84, activeDecay)} ${cadenceRecall}`,
+              `- Retour Z1 metabolique ${recallRestMin}m 62-68% 90rpm`,
             ];
 
       name = isFatigued
@@ -1065,11 +1549,19 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
           ? `Durabilité post-${preloadKjEstimated} kJ : bloc final sous fatigue accumulée, veille dérive ECG TymeWear & hydratation ${totalHydrationMl} ml.`
           : "Protéines post-effort végétariennes/pesco (whey, œufs, tempeh ou poisson).",
       ];
+      if (activeDecay < 0.99) {
+        cues.push(
+          `Calibration Vekta late-ride ${Math.round(activeDecay * 100)}% (-${Math.round((1 - activeDecay) * 100)} % watts fin de sortie).`
+        );
+      }
+      if (vtInfo?.sv1Tag) {
+        cues.push(`Repères TymeWear : ${vtInfo.sv1Tag}.`);
+      }
       lines = isFatigued
         ? [
             "Warmup",
             "- Echauffement progressif 15m ramp 50-65% 88rpm",
-            `- Pre-charge aerobie SV1 (~${preloadKjEstimated} kJ accumules, ${carbsGPerH} g/h = ${totalCarbsG} g glucides totaux, ${totalHydrationMl} ml + ${totalSodiumMg} mg Na+) ${formatIcuDuration(preLongMin)} 62-72% 90rpm`,
+            `- Pre-charge aerobie SV1 (~${preloadKjEstimated} kJ accumules, ${carbsGPerH} g/h = ${totalCarbsG} g glucides totaux, ${totalHydrationMl} ml + ${totalSodiumMg} mg Na+${vtInfo?.sv1Tag ? `, ${vtInfo.sv1Tag}` : ""}) ${formatIcuDuration(preLongMin)} 62-72% 90rpm`,
             "",
             ...endBlockLines,
             "",
@@ -1264,6 +1756,91 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
       ];
       break;
     }
+
+    case "HEAT_ACCLIMATION_CORE": {
+      durationMin = clip(durationMin, 45, 75);
+      const warmupMin = 12;
+      const cooldownMin = 8;
+      const thermalBudgetMin = Math.max(25, durationMin - warmupMin - cooldownMin);
+      const holdMin = clip(thermalBudgetMin, 25, 35);
+      const extraCoolMin = Math.max(0, thermalBudgetMin - holdMin);
+      const sodiumMgPerH = clip(Math.round(Number(params.sodiumMgPerH) || 850), 750, 1000);
+      const hydrationMlPerH = 900;
+      const totalHours = durationMin / 60;
+      nutritionProtocol = {
+        carbsGPerH: 45,
+        totalCarbsG: Math.round(45 * totalHours),
+        sugarRatio: "1:0.8",
+        hydrationMlPerH,
+        totalHydrationMl: Math.round(hydrationMlPerH * totalHours),
+        sodiumMgPerH,
+        totalSodiumMg: Math.round(sodiumMgPerH * totalHours),
+        dietMatrix: "vegetarienne_pesco_sans_gelatine",
+      };
+      name = `Acclimatation Thermique CORE (${durationMin}m · 38.3-38.6°C)`;
+      cues = [
+        "Capteur CORE : atteindre 38.3-38.6 °C en 12-15 min (sans ventilateur ou sur-vêtu) et maintenir 25-35 min.",
+        "PLAFOND STRICT < 38.8 °C : activer ventilateur / stopper immédiatement si CORE >= 38.8 °C.",
+        `Hydratation hyper-sodée : ${hydrationMlPerH} ml/h + ${sodiumMgPerH} mg Na+/h (750-1000 mg Na+/h).`,
+      ];
+      lines = [
+        "Warmup",
+        `- Montee thermique controlee sans ventilateur (cible CORE 38.3 C) ${warmupMin}m 55-64% 88rpm`,
+        "",
+        "Main set",
+        `- Maintien thermique CORE 38.3-38.6 C (plafond strict < 38.8 C, ${sodiumMgPerH} mg Na+/h, ${hydrationMlPerH} ml/h) ${formatIcuDuration(holdMin)} 58-68% 88-90rpm`,
+        ...(extraCoolMin > 0
+          ? [
+              `- Stabilisation thermique basse (ventilateur ON si CORE > 38.6 C) ${formatIcuDuration(extraCoolMin)} 55-62% 85rpm`,
+            ]
+          : []),
+        "",
+        "Cooldown",
+        `- Retour au calme thermique (ventilation active + refroidissement) ${cooldownMin}m 50-55% 85rpm`,
+      ];
+      break;
+    }
+  }
+
+  let wPrimeCheck = null;
+  if (
+    category === "WORKOUT" &&
+    meta.id !== "KBOX_STRENGTH" &&
+    meta.id !== "HEAT_ACCLIMATION_CORE" &&
+    sport !== "Run" &&
+    sport !== "Walk"
+  ) {
+    const rawCp = Number(params.cpW ?? profile?.cpW);
+    const cpW =
+      Number.isFinite(rawCp) && rawCp > 60 ? Math.round(rawCp) : zones.ftp;
+    const rawWp = Number(params.wPrimeJ ?? profile?.wPrimeJ);
+    const wPrimeJ = clip(
+      Math.round(Number.isFinite(rawWp) && rawWp > 1000 ? rawWp : 18000),
+      6000,
+      45000
+    );
+    const guardrail = enforceWPrimeGuardrail({
+      lines,
+      ftpW: zones.ftp,
+      cpW,
+      wPrimeJ,
+    });
+    lines = guardrail.lines;
+    if (guardrail.autoAdjusted && guardrail.addedMinutes > 0) {
+      durationMin += guardrail.addedMinutes;
+    }
+    if (guardrail.autoAdjusted) {
+      cues.push(
+        `Garde-fou W' Balance (Skiba) déclenché : récupération/cible supra-CP ajustée (min W'bal = ${guardrail.sim.minBalancePct}%).`
+      );
+    }
+    wPrimeCheck = {
+      cpW: guardrail.sim.cpW,
+      wPrimeJ: guardrail.sim.wPrimeJ,
+      minBalanceJ: guardrail.sim.minBalanceJ,
+      minBalancePct: guardrail.sim.minBalancePct,
+      autoAdjusted: guardrail.autoAdjusted,
+    };
   }
 
   const sisterAppUrl = resolveSisterUrl(sisterApp, sisterAppUrls);
@@ -1288,6 +1865,10 @@ export function buildWorkoutFromArchetype(archetypeOrAlias, params = {}) {
     cues,
     nutritionProtocol,
     coldBathAllowed,
+    progressionLevel,
+    lateRideDecayFactor:
+      effectivePlacementMode === "fatigued_kj" ? lateRideDecayFactor : 1.0,
+    wPrimeCheck,
     transferApplied: {
       placementMode: effectivePlacementMode,
       preloadKjEstimated,

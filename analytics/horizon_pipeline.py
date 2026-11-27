@@ -32,6 +32,7 @@ from dotenv import dotenv_values
 import duckdb
 import httpx
 import numpy as np
+import polars as pl
 from tenacity import (
     retry,
     retry_if_exception_type,
@@ -45,6 +46,7 @@ try:
         BiomarkerBaselineStats,
         CurrentLoadSnapshot,
         DecouplingTrendSummary,
+        DurabilityProfileSummary,
         HorizonSnapshot,
         LongTermLoadEnvelope,
         PowerDurationCurveSummary,
@@ -52,6 +54,7 @@ try:
         SportVolumeSummary,
         ThreeZoneDistribution,
         ThresholdTrendPoint,
+        VentilatoryThresholdsSummary,
         WeeklyVolumeSummary,
     )
 except ImportError:
@@ -60,6 +63,7 @@ except ImportError:
         BiomarkerBaselineStats,
         CurrentLoadSnapshot,
         DecouplingTrendSummary,
+        DurabilityProfileSummary,
         HorizonSnapshot,
         LongTermLoadEnvelope,
         PowerDurationCurveSummary,
@@ -67,12 +71,14 @@ except ImportError:
         SportVolumeSummary,
         ThreeZoneDistribution,
         ThresholdTrendPoint,
+        VentilatoryThresholdsSummary,
         WeeklyVolumeSummary,
     )
 
 
 DEFAULT_DB_PATH = Path(r"C:\Workspace\90_DATA\sport\athlete_horizon.duckdb")
 DEFAULT_PARQUET_PATH = Path(r"C:\Workspace\90_DATA\pedaling_cache\activities_meta.parquet")
+DEFAULT_STREAMS_DIR = Path(r"C:\Workspace\90_DATA\pedaling_cache\streams")
 DEFAULT_EXPORTS_DIR = Path(r"C:\Workspace\90_DATA\sport\exports_notebooklm")
 DEFAULT_SNAPSHOT_PATH = Path(r"C:\Workspace\01_SPORT_BIO\webplanner\data\horizon_snapshot.json")
 
@@ -469,6 +475,36 @@ def _interval_overlap_ratio(
     return overlap / min(dur_a, dur_b)
 
 
+def _batch_upsert_sql(
+    con: duckdb.DuckDBPyConnection,
+    insert_prefix: str,
+    conflict_suffix: str,
+    rows: list[tuple[Any, ...]],
+    ncols: int,
+    chunk_size: int = 100,
+) -> None:
+    """Exécute un upsert multi-lignes par paquets SQL paramétrés (300x plus rapide)."""
+    if not rows:
+        return
+    row_ph = f"({', '.join(['?'] * ncols)})"
+    for idx in range(0, len(rows), chunk_size):
+        chunk = rows[idx : idx + chunk_size]
+        values_sql = ", ".join([row_ph] * len(chunk))
+        flat_params = [val for row in chunk for val in row]
+        sql = f"{insert_prefix} VALUES {values_sql} {conflict_suffix}".strip()
+        con.execute(sql, flat_params)
+
+
+def _merge_tuple_rows(
+    existing_row: tuple[Any, ...], new_row: tuple[Any, ...], overwrite_indices: set[int]
+) -> tuple[Any, ...]:
+    """Fusionne deux tuples d'upsert intra-batch sans écraser les valeurs non-nulles."""
+    return tuple(
+        new_val if (i in overwrite_indices or new_val is not None) else old_val
+        for i, (old_val, new_val) in enumerate(zip(existing_row, new_row))
+    )
+
+
 def upsert_activities(con: duckdb.DuckDBPyConnection, records: list[dict[str, Any]]) -> int:
     """Insère ou fusionne de manière idempotente des activités dans `activities_history`."""
     if not records:
@@ -490,7 +526,6 @@ def upsert_activities(con: duckdb.DuckDBPyConnection, records: list[dict[str, An
         )
 
     now_ts = datetime.now(timezone.utc).replace(tzinfo=None)
-    placeholders = ", ".join(["?"] * len(ACTIVITY_COLUMNS))
     cols_sql = ", ".join(ACTIVITY_COLUMNS)
     update_assignments = ", ".join(
         f"{col} = excluded.{col}"
@@ -499,12 +534,13 @@ def upsert_activities(con: duckdb.DuckDBPyConnection, records: list[dict[str, An
         for col in ACTIVITY_COLUMNS
         if col != "id"
     )
-    sql = (
-        f"INSERT INTO activities_history ({cols_sql}) VALUES ({placeholders}) "
-        f"ON CONFLICT (id) DO UPDATE SET {update_assignments}"
-    )
-
-    rows_to_write: list[tuple[Any, ...]] = []
+    insert_prefix = f"INSERT INTO activities_history ({cols_sql})"
+    conflict_suffix = f"ON CONFLICT (id) DO UPDATE SET {update_assignments}"
+    overwrite_act_idx = {
+        ACTIVITY_COLUMNS.index(c)
+        for c in ("start_date_local", "activity_date", "source", "ingested_at")
+    }
+    dedup_rows: dict[str, tuple[Any, ...]] = {}
     for rec in records:
         ts_iso = normalize_timestamp_iso(rec.get("start_date_local"))
         act_date = parse_iso_date(ts_iso) or parse_iso_date(rec.get("activity_date"))
@@ -574,10 +610,19 @@ def upsert_activities(con: duckdb.DuckDBPyConnection, records: list[dict[str, An
             "source": sanitize_text(rec.get("source") or "unknown", 40),
             "ingested_at": now_ts,
         }
-        rows_to_write.append(tuple(row_map[col] for col in ACTIVITY_COLUMNS))
+        row_tuple = tuple(row_map[col] for col in ACTIVITY_COLUMNS)
+        if raw_id in dedup_rows:
+            dedup_rows[raw_id] = _merge_tuple_rows(
+                dedup_rows[raw_id], row_tuple, overwrite_act_idx
+            )
+        else:
+            dedup_rows[raw_id] = row_tuple
 
+    rows_to_write = list(dedup_rows.values())
     if rows_to_write:
-        con.executemany(sql, rows_to_write)
+        _batch_upsert_sql(
+            con, insert_prefix, conflict_suffix, rows_to_write, len(ACTIVITY_COLUMNS)
+        )
     return len(rows_to_write)
 
 
@@ -614,7 +659,6 @@ def upsert_wellness(con: duckdb.DuckDBPyConnection, records: list[dict[str, Any]
         return 0
 
     now_ts = datetime.now(timezone.utc).replace(tzinfo=None)
-    placeholders = ", ".join(["?"] * len(WELLNESS_COLUMNS))
     cols_sql = ", ".join(f'"{c}"' for c in WELLNESS_COLUMNS)
     update_assignments = ", ".join(
         f'"{col}" = excluded."{col}"'
@@ -623,12 +667,12 @@ def upsert_wellness(con: duckdb.DuckDBPyConnection, records: list[dict[str, Any]
         for col in WELLNESS_COLUMNS
         if col != "date"
     )
-    sql = (
-        f"INSERT INTO wellness_history ({cols_sql}) VALUES ({placeholders}) "
-        f"ON CONFLICT (date) DO UPDATE SET {update_assignments}"
-    )
-
-    rows_to_write: list[tuple[Any, ...]] = []
+    insert_prefix = f"INSERT INTO wellness_history ({cols_sql})"
+    conflict_suffix = f"ON CONFLICT (date) DO UPDATE SET {update_assignments}"
+    overwrite_well_idx = {
+        WELLNESS_COLUMNS.index(c) for c in ("source", "ingested_at")
+    }
+    dedup_rows: dict[date, tuple[Any, ...]] = {}
     for rec in records:
         w_date = parse_iso_date(rec.get("date") or rec.get("id"))
         if w_date is None:
@@ -666,10 +710,19 @@ def upsert_wellness(con: duckdb.DuckDBPyConnection, records: list[dict[str, Any]
         }
         for custom in CUSTOM_WELLNESS_FIELDS:
             row_map[custom] = to_finite_float(rec.get(custom))
-        rows_to_write.append(tuple(row_map[col] for col in WELLNESS_COLUMNS))
+        row_tuple = tuple(row_map[col] for col in WELLNESS_COLUMNS)
+        if w_date in dedup_rows:
+            dedup_rows[w_date] = _merge_tuple_rows(
+                dedup_rows[w_date], row_tuple, overwrite_well_idx
+            )
+        else:
+            dedup_rows[w_date] = row_tuple
 
+    rows_to_write = list(dedup_rows.values())
     if rows_to_write:
-        con.executemany(sql, rows_to_write)
+        _batch_upsert_sql(
+            con, insert_prefix, conflict_suffix, rows_to_write, len(WELLNESS_COLUMNS)
+        )
     return len(rows_to_write)
 
 
@@ -679,32 +732,33 @@ def upsert_power_curves(con: duckdb.DuckDBPyConnection, records: list[dict[str, 
         return 0
 
     now_ts = datetime.now(timezone.utc).replace(tzinfo=None)
-    sql = """
-        INSERT OR REPLACE INTO power_curves_history
-        (window_label, sport, secs, watts, watts_kg, as_of_date, source, ingested_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    """
-    rows: list[tuple[Any, ...]] = []
+    insert_prefix = (
+        "INSERT OR REPLACE INTO power_curves_history "
+        "(window_label, sport, secs, watts, watts_kg, as_of_date, source, ingested_at)"
+    )
+    dedup_rows: dict[tuple[str, str, int, date], tuple[Any, ...]] = {}
     for rec in records:
         as_of = parse_iso_date(rec.get("as_of_date"))
         watts = to_finite_float(rec.get("watts"))
         secs = rec.get("secs")
         if as_of is None or watts is None or secs is None:
             continue
-        rows.append(
-            (
-                sanitize_text(rec.get("window_label"), 24),
-                sanitize_text(rec.get("sport") or "Ride", 40) or "Ride",
-                int(secs),
-                watts,
-                to_finite_float(rec.get("watts_kg")),
-                as_of,
-                sanitize_text(rec.get("source") or "unknown", 40),
-                now_ts,
-            )
+        w_lbl = sanitize_text(rec.get("window_label"), 24)
+        sp = sanitize_text(rec.get("sport") or "Ride", 40) or "Ride"
+        sec_i = int(secs)
+        dedup_rows[(w_lbl, sp, sec_i, as_of)] = (
+            w_lbl,
+            sp,
+            sec_i,
+            watts,
+            to_finite_float(rec.get("watts_kg")),
+            as_of,
+            sanitize_text(rec.get("source") or "unknown", 40),
+            now_ts,
         )
+    rows = list(dedup_rows.values())
     if rows:
-        con.executemany(sql, rows)
+        _batch_upsert_sql(con, insert_prefix, "", rows, 8)
     return len(rows)
 
 
@@ -1523,10 +1577,247 @@ def _compute_power_duration_and_thresholds(
     return pdc_summary, threshold_history
 
 
+def _compute_streams_durability_and_tymewear(
+    con: duckdb.DuckDBPyConnection,
+    ref_date: date,
+    weight_kg: float | None,
+    streams_dir: Path = DEFAULT_STREAMS_DIR,
+) -> tuple[DurabilityProfileSummary | None, VentilatoryThresholdsSummary | None]:
+    """Analyse les streams Parquet 1Hz pour la durabilité (kJ/kg) et seuils TymeWear/DFA."""
+    if not streams_dir.exists() or not streams_dir.is_dir():
+        return None, None
+
+    stream_files = sorted(streams_dir.glob("*.parquet"))
+    if not stream_files:
+        return None, None
+
+    act_meta_rows = con.execute(
+        "SELECT id, activity_date, COALESCE(type, 'Ride') FROM activities_history"
+    ).fetchall()
+    act_meta = {str(aid): (adate, str(atype)) for aid, adate, atype in act_meta_rows}
+    cutoff_365 = ref_date - timedelta(days=365)
+
+    eff_weight_kg = weight_kg if (weight_kg is not None and weight_kg > 0) else 70.0
+    duration_specs: tuple[tuple[int, str, float], ...] = (
+        (5, "5s", 1800.0),
+        (60, "1m", 1000.0),
+        (300, "5m", 700.0),
+        (1200, "20m", 600.0),
+    )
+    bucket_ranges: tuple[tuple[str, float, float], ...] = (
+        ("0", -1.0, 10.0),
+        ("15", 10.0, 25.0),
+        ("30", 25.0, 40.0),
+        ("45", 40.0, 1e9),
+    )
+
+    per_ride_bests: dict[str, dict[str, list[float]]] = {
+        label: {b_name: [] for b_name, _, _ in bucket_ranges}
+        for _, label, _ in duration_specs
+    }
+    streams_analyzed = 0
+    streams_tymewear = 0
+
+    sv1_samples: dict[str, list[np.ndarray]] = {
+        "watts": [],
+        "heartrate": [],
+        "tidal_volume_min": [],
+        "respiration": [],
+    }
+    sv2_samples: dict[str, list[np.ndarray]] = {
+        "watts": [],
+        "heartrate": [],
+        "tidal_volume_min": [],
+        "respiration": [],
+    }
+
+    needed_cols = [
+        "activity_id",
+        "time",
+        "watts",
+        "heartrate",
+        "dfa_a1",
+        "respiration",
+        "tidal_volume_min",
+        "artifacts",
+    ]
+
+    for stream_path in stream_files:
+        schema_cols = set(pl.read_parquet_schema(stream_path).keys())
+        if "time" not in schema_cols or "watts" not in schema_cols:
+            continue
+
+        read_cols = [c for c in needed_cols if c in schema_cols]
+        df = pl.read_parquet(stream_path, columns=read_cols)
+        if df.height < 5:
+            continue
+
+        act_id = stream_path.stem
+        if "activity_id" in read_cols:
+            first_aid = df["activity_id"].drop_nulls().head(1).to_list()
+            if first_aid:
+                act_id = str(first_aid[0])
+
+        meta = act_meta.get(act_id)
+        if meta is not None:
+            act_date, act_type = meta
+            if act_date is not None and (act_date < cutoff_365 or act_date > ref_date):
+                continue
+            if act_type not in ("Ride", "VirtualRide", "GravelRide", "MountainBikeRide", "Workout"):
+                continue
+
+        df_time = df.filter(pl.col("time").is_not_null())
+        if df_time.height < 5:
+            continue
+
+        t = df_time["time"].to_numpy().astype(np.float64)
+        raw_w = df_time["watts"].fill_null(0.0).to_numpy().astype(np.float64)
+        valid_w = np.where((raw_w >= 0.0) & (raw_w <= 2500.0) & np.isfinite(raw_w), raw_w, 0.0)
+        if not np.any(valid_w > 0.0):
+            continue
+
+        streams_analyzed += 1
+        dt = np.empty_like(t)
+        dt[0] = 1.0
+        if t.size > 1:
+            dt[1:] = np.clip(np.diff(t), 1.0, 5.0)
+        cum_kj_kg = np.cumsum(valid_w * dt) / 1000.0 / eff_weight_kg
+        cs = np.concatenate(([0.0], np.cumsum(valid_w)))
+        n_pts = valid_w.size
+
+        for win, label, cap in duration_specs:
+            if n_pts < win:
+                continue
+            rm = (cs[win:] - cs[:-win]) / float(win)
+            span = t[win - 1 :] - t[: n_pts - win + 1]
+            valid_mask = (rm <= cap) & (span <= float(win) * 1.25 + 10.0)
+            if not np.any(valid_mask):
+                continue
+            mid_offset = win // 2
+            mid_kj = cum_kj_kg[mid_offset : mid_offset + rm.size]
+            for b_name, lo, hi in bucket_ranges:
+                mask = valid_mask & (mid_kj >= lo) & (mid_kj < hi)
+                if np.any(mask):
+                    per_ride_bests[label][b_name].append(float(np.max(rm[mask])))
+
+        # Calibration TymeWear / DFA a1
+        if "dfa_a1" in read_cols and "tidal_volume_min" in read_cols:
+            has_dfa = df_time["dfa_a1"].drop_nulls().len() >= 30
+            has_ve = df_time["tidal_volume_min"].drop_nulls().len() >= 30
+            if has_dfa and has_ve:
+                streams_tymewear += 1
+                art_cond = (
+                    (pl.col("artifacts").is_null() | (pl.col("artifacts") < 5.0))
+                    if "artifacts" in read_cols
+                    else pl.lit(True)
+                )
+                clean_df = df_time.filter(
+                    art_cond
+                    & (pl.col("watts") >= 80.0)
+                    & (pl.col("tidal_volume_min") > 15.0)
+                    & pl.col("dfa_a1").is_not_null()
+                )
+                if clean_df.height > 0:
+                    sv1_df = clean_df.filter(pl.col("dfa_a1").is_between(0.72, 0.78))
+                    sv2_df = clean_df.filter(pl.col("dfa_a1").is_between(0.47, 0.53))
+                    for col_name in ("watts", "heartrate", "tidal_volume_min", "respiration"):
+                        if col_name in clean_df.columns:
+                            if sv1_df.height > 0:
+                                arr1 = sv1_df[col_name].drop_nulls().to_numpy().astype(np.float64)
+                                arr1 = arr1[np.isfinite(arr1) & (arr1 > 0.0)]
+                                if arr1.size > 0:
+                                    sv1_samples[col_name].append(arr1)
+                            if sv2_df.height > 0:
+                                arr2 = sv2_df[col_name].drop_nulls().to_numpy().astype(np.float64)
+                                arr2 = arr2[np.isfinite(arr2) & (arr2 > 0.0)]
+                                if arr2.size > 0:
+                                    sv2_samples[col_name].append(arr2)
+
+    if streams_analyzed == 0 and streams_tymewear == 0:
+        return None, None
+
+    def _agg_bucket_map(label: str) -> dict[str, float | None]:
+        out_map: dict[str, float | None] = {}
+        for b_name, _, _ in bucket_ranges:
+            vals = per_ride_bests[label][b_name]
+            if not vals:
+                out_map[b_name] = None
+            elif len(vals) >= 10:
+                out_map[b_name] = round(float(np.percentile(vals, 95)), 1)
+            else:
+                out_map[b_name] = round(float(np.max(vals)), 1)
+        return out_map
+
+    mmp_5s = _agg_bucket_map("5s")
+    mmp_1m = _agg_bucket_map("1m")
+    mmp_5m = _agg_bucket_map("5m")
+    mmp_20m = _agg_bucket_map("20m")
+
+    def _retention_pct(bucket_map: dict[str, float | None]) -> float | None:
+        val_30 = bucket_map.get("30")
+        fresh_candidates = [
+            v for k in ("0", "15") if (v := bucket_map.get(k)) is not None and v > 0
+        ]
+        if val_30 is None or not fresh_candidates:
+            return None
+        fresh_peak = max(fresh_candidates)
+        return round(min(150.0, 100.0 * val_30 / fresh_peak), 1)
+
+    ret_5m = _retention_pct(mmp_5m)
+    ret_20m = _retention_pct(mmp_20m)
+    ref_ret = ret_20m if ret_20m is not None else ret_5m
+    late_factor = (
+        max(0.88, min(1.0, round(ref_ret / 100.0, 3)))
+        if ref_ret is not None
+        else None
+    )
+
+    durability = (
+        DurabilityProfileSummary(
+            streamsAnalyzedCount=streams_analyzed,
+            bucketsKjKg=[0, 15, 30, 45],
+            mmp5sByBucket=mmp_5s,
+            mmp1mByBucket=mmp_1m,
+            mmp5mByBucket=mmp_5m,
+            mmp20mByBucket=mmp_20m,
+            retention5mAt30KjKgPct=ret_5m,
+            retention20mAt30KjKgPct=ret_20m,
+            recommendedLateRideFactor=late_factor,
+        )
+        if streams_analyzed > 0
+        else None
+    )
+
+    def _sample_median(chunks: list[np.ndarray]) -> float | None:
+        if not chunks:
+            return None
+        merged = np.concatenate(chunks)
+        return round(float(np.median(merged)), 1) if merged.size > 0 else None
+
+    ventilatory = (
+        VentilatoryThresholdsSummary(
+            streamsWithTymewearCount=streams_tymewear,
+            sv1WattsObserved=_sample_median(sv1_samples["watts"]),
+            sv1HrObserved=_sample_median(sv1_samples["heartrate"]),
+            sv1VeLMin=_sample_median(sv1_samples["tidal_volume_min"]),
+            sv1RfRpm=_sample_median(sv1_samples["respiration"]),
+            sv2WattsObserved=_sample_median(sv2_samples["watts"]),
+            sv2HrObserved=_sample_median(sv2_samples["heartrate"]),
+            sv2VeLMin=_sample_median(sv2_samples["tidal_volume_min"]),
+            sv2RfRpm=_sample_median(sv2_samples["respiration"]),
+        )
+        if streams_tymewear > 0
+        else None
+    )
+
+    return durability, ventilatory
+
+
 def compute_horizon_snapshot(
     con: duckdb.DuckDBPyConnection,
     profile_override: dict[str, float | None] | None = None,
     now: datetime | None = None,
+    streams_dir: Path = DEFAULT_STREAMS_DIR,
 ) -> HorizonSnapshot:
     """Agrège la base DuckDB en un `HorizonSnapshot` complet validé par Pydantic."""
     now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -1638,6 +1929,9 @@ def compute_horizon_snapshot(
     pdc_summary, threshold_history = _compute_power_duration_and_thresholds(
         con, weight_kg=weight_kg, profile_ftp=ftp_w
     )
+    durability_profile, ventilatory_thresholds = _compute_streams_durability_and_tymewear(
+        con, ref_date=ref_date, weight_kg=weight_kg, streams_dir=streams_dir
+    )
 
     if ftp_w is None and pdc_summary.estimatedFtpW is not None:
         ftp_w = pdc_summary.estimatedFtpW
@@ -1711,6 +2005,8 @@ def compute_horizon_snapshot(
             maxHandgripKg=round(max_hg, 2) if max_hg is not None else None,
             latestActivityDate=latest_act_date.isoformat() if latest_act_date else None,
         ),
+        durabilityProfile=durability_profile,
+        ventilatoryThresholds=ventilatory_thresholds,
     )
 
 
@@ -1814,6 +2110,7 @@ def run_pipeline(
     snapshot_path: Path = DEFAULT_SNAPSHOT_PATH,
     parquet_path: Path = DEFAULT_PARQUET_PATH,
     exports_dir: Path = DEFAULT_EXPORTS_DIR,
+    streams_dir: Path = DEFAULT_STREAMS_DIR,
     use_local_sources: bool = False,
     use_sync_api: bool = False,
     push_drive: bool = False,
@@ -1877,7 +2174,9 @@ def run_pipeline(
             well_upserted += w
             pdc_upserted += p
 
-        snapshot = compute_horizon_snapshot(con, profile_override=profile_override)
+        snapshot = compute_horizon_snapshot(
+            con, profile_override=profile_override, streams_dir=streams_dir
+        )
         snapshot_bytes = export_snapshot_json(snapshot, output_path=snapshot_path)
 
         if push_drive:
@@ -2035,6 +2334,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_EXPORTS_DIR,
         help="Dossier des exports CSV NotebookLM.",
     )
+    parser.add_argument(
+        "--streams-dir",
+        type=Path,
+        default=DEFAULT_STREAMS_DIR,
+        help="Dossier des streams Parquet seconde par seconde.",
+    )
     return parser
 
 
@@ -2074,6 +2379,7 @@ def main(argv: list[str] | None = None) -> int:
         snapshot_path=args.output,
         parquet_path=args.parquet_path,
         exports_dir=args.exports_dir,
+        streams_dir=args.streams_dir,
         use_local_sources=use_local,
         use_sync_api=use_api,
         push_drive=use_drive,

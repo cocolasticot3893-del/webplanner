@@ -6,10 +6,12 @@
  */
 
 export const DB_NAME = "webplanner_db_v1";
-export const DB_VERSION = 3;
+export const DB_VERSION = 4;
 export const FALLBACK_STORAGE_KEY = "WEBPLANNER_DB_FALLBACK_V1";
 export const BACKUP_SCHEMA = "webplanner_backup_v1";
+export const CLOUD_SYNC_SCHEMA = "webplanner_cloud_v1";
 export const MAX_IMPORT_JSON_BYTES = 2 * 1024 * 1024;
+export const MAX_CLOUD_BUNDLE_BYTES = 60 * 1024;
 
 export const STORE_CONFIGS = Object.freeze({
   goals: { keyPath: "id" },
@@ -21,9 +23,26 @@ export const STORE_CONFIGS = Object.freeze({
   intervals_wellness: { keyPath: "id" },
   intervals_sync_meta: { keyPath: "key" },
   training_blueprints: { keyPath: "id" },
+  progression_levels: { keyPath: "systemKey" },
 });
 
 export const STORE_NAMES = Object.freeze(Object.keys(STORE_CONFIGS));
+
+export const PROGRESSION_SYSTEM_KEYS = Object.freeze([
+  "sv1_durability",
+  "tempo_sst",
+  "sv2_tte",
+  "vo2max",
+  "anaerobic_sprint",
+]);
+
+export const COGNITIVE_LOAD_SLOTS = new Set([
+  "none",
+  "morning_grind",
+  "afternoon_grind",
+  "evening_grind",
+  "full_day_deep_work",
+]);
 
 export const GOAL_HORIZONS = new Set(["short", "medium", "long"]);
 export const GOAL_CATEGORIES = new Set(["event", "physio", "volume", "health"]);
@@ -450,6 +469,20 @@ function normalizeAvailabilityDay(rawDay) {
       ? /** @type {Record<string, unknown>} */ (day.equipment)
       : {};
 
+  const rawCogSlot =
+    typeof day.cognitiveLoadSlot === "string"
+      ? day.cognitiveLoadSlot.trim()
+      : "none";
+  const cognitiveLoadSlot = COGNITIVE_LOAD_SLOTS.has(rawCogSlot)
+    ? rawCogSlot
+    : "none";
+
+  const cogHoursNum = Number(day.cognitiveHours ?? 0);
+  const cognitiveHours =
+    Number.isFinite(cogHoursNum) && cogHoursNum >= 0
+      ? Math.round(Math.min(14, cogHoursNum) * 10) / 10
+      : 0;
+
   return {
     availableMinutes,
     allowedSports,
@@ -458,6 +491,8 @@ function normalizeAvailabilityDay(rawDay) {
       kbox: Boolean(eqRaw.kbox),
       outdoor: eqRaw.outdoor === undefined ? true : Boolean(eqRaw.outdoor),
     },
+    cognitiveLoadSlot,
+    cognitiveHours,
   };
 }
 
@@ -933,6 +968,14 @@ export function buildAvailabilityFromFootprint(
         outdoor:
           existingEq.outdoor === undefined ? true : Boolean(existingEq.outdoor),
       },
+      cognitiveLoadSlot:
+        typeof existingDay.cognitiveLoadSlot === "string" &&
+        COGNITIVE_LOAD_SLOTS.has(existingDay.cognitiveLoadSlot)
+          ? existingDay.cognitiveLoadSlot
+          : "none",
+      cognitiveHours: Number.isFinite(Number(existingDay.cognitiveHours))
+        ? Math.max(0, Math.min(14, Number(existingDay.cognitiveHours)))
+        : 0,
     };
   }
 
@@ -943,6 +986,108 @@ export function buildAvailabilityFromFootprint(
       "Gabarit calibré sur historique Intervals.icu",
     isDefault: true,
     days,
+  };
+}
+
+/**
+ * Estime les niveaux initiaux de progression [3.0..8.5] pour les 5 filières
+ * d'après les 6 dernières semaines d'activités réelles Intervals.icu.
+ * @param {Array<Record<string, any>>} activities
+ * @param {Record<string, any>} [athleteProfile={}]
+ * @param {{ nowIso?: string }} [options={}]
+ * @returns {Record<"sv1_durability" | "tempo_sst" | "sv2_tte" | "vo2max" | "anaerobic_sprint", number>}
+ */
+export function inferInitialProgressionLevelsFromActivities(
+  activities = [],
+  athleteProfile = {},
+  { nowIso = new Date().toISOString().slice(0, 10) } = {}
+) {
+  const clampLvl = (val) => Math.round(Math.min(8.5, Math.max(3.0, val)) * 10) / 10;
+  const endYmd = ISO_DATE_RE.test(String(nowIso).slice(0, 10))
+    ? String(nowIso).slice(0, 10)
+    : new Date().toISOString().slice(0, 10);
+  const startDate = new Date(`${endYmd}T00:00:00Z`);
+  startDate.setUTCDate(startDate.getUTCDate() - 41);
+  const startYmd = startDate.toISOString().slice(0, 10);
+
+  const ftpW = Math.max(120, Number(athleteProfile?.ftpW) || 280);
+  const recent = (Array.isArray(activities) ? activities : []).filter((act) => {
+    if (!act || typeof act !== "object") return false;
+    const moving = Number(act.moving_time ?? act.elapsed_time ?? 0);
+    if (!Number.isFinite(moving) || moving <= 0) return false;
+    const d = String(act.start_date_local ?? act.start_date ?? "").slice(0, 10);
+    return !d || (d >= startYmd && d <= endYmd);
+  });
+
+  if (recent.length === 0) {
+    return {
+      sv1_durability: 4.5,
+      tempo_sst: 4.5,
+      sv2_tte: 4.5,
+      vo2max: 4.0,
+      anaerobic_sprint: 4.0,
+    };
+  }
+
+  let totalHours = 0;
+  let maxRideMin = 0;
+  let tempoScore = 0;
+  let sv2Score = 0;
+  let vo2Score = 0;
+  let sprintKboxScore = 0;
+
+  for (const act of recent) {
+    const mins = (Number(act.moving_time ?? act.elapsed_time ?? 0) || 0) / 60;
+    const tss = Math.max(0, Number(act.icu_training_load) || 0);
+    const name = String(act.name ?? "").toLowerCase();
+    const type = String(act.type ?? "");
+    totalHours += mins / 60;
+    if (mins > maxRideMin && type !== "WeightTraining") maxRideMin = mins;
+
+    const rawIf =
+      Number(act.icu_intensity) > 2
+        ? Number(act.icu_intensity) / 100
+        : Number(act.icu_intensity) > 0
+          ? Number(act.icu_intensity)
+          : Number(act.average_watts) > 0
+            ? Number(act.average_watts) / ftpW
+            : mins > 0 && tss > 0
+              ? Math.sqrt(tss / ((mins / 60) * 100))
+              : 0.65;
+
+    if ((rawIf >= 0.76 && rawIf < 0.89) || /tempo|sweet\s*spot|sst/.test(name)) {
+      tempoScore += Math.min(2.0, mins / 60);
+    }
+    if ((rawIf >= 0.89 && rawIf <= 1.02) || /sv2|seuil|threshold|ftp|clm/.test(name)) {
+      sv2Score += Math.min(2.2, mins / 45);
+    }
+    if (rawIf > 1.02 || /vo2|pma|tabata|30\/15|30-15/.test(name)) {
+      vo2Score += 1.0;
+    }
+    if (
+      type === "WeightTraining" ||
+      Number(act.EccentricStrainIndex) > 0 ||
+      /sprint|neuro|kbox|anaero|pic/.test(name)
+    ) {
+      sprintKboxScore += 1.0;
+    }
+  }
+
+  const weeklyHours = totalHours / 6;
+  const sv1Level = clampLvl(
+    3.2 + Math.min(3.5, weeklyHours * 0.16) + (maxRideMin >= 240 ? 1.4 : maxRideMin >= 150 ? 0.8 : 0.2)
+  );
+  const tempoLevel = clampLvl(3.4 + Math.min(4.2, tempoScore * 0.45 + weeklyHours * 0.06));
+  const sv2Level = clampLvl(3.3 + Math.min(4.4, sv2Score * 0.55 + weeklyHours * 0.04));
+  const vo2Level = clampLvl(3.2 + Math.min(4.5, vo2Score * 0.75));
+  const sprintLevel = clampLvl(3.2 + Math.min(4.5, sprintKboxScore * 0.7));
+
+  return {
+    sv1_durability: sv1Level,
+    tempo_sst: tempoLevel,
+    sv2_tte: sv2Level,
+    vo2max: vo2Level,
+    anaerobic_sprint: sprintLevel,
   };
 }
 
@@ -1288,6 +1433,7 @@ export function createPlannerStorage({
   const wellnessStore = storeOps("intervals_wellness");
   const syncMetaStore = storeOps("intervals_sync_meta");
   const blueprintsStore = storeOps("training_blueprints");
+  const progressionStore = storeOps("progression_levels");
 
   // --- GOALS ---
   async function saveGoal(goalInput) {
@@ -1661,6 +1807,338 @@ export function createPlannerStorage({
     return blueprintsStore.remove(id);
   }
 
+  // --- PROGRESSION LEVELS (5 FILIÈRES) ---
+  function normalizeProgressionEntry(systemKey, rawEntry, ts) {
+    const obj =
+      rawEntry && typeof rawEntry === "object" && !Array.isArray(rawEntry)
+        ? sanitizePlainValue(rawEntry)
+        : {};
+    const numVal =
+      typeof rawEntry === "number"
+        ? rawEntry
+        : Number(obj.level ?? 5.0);
+    const level =
+      Number.isFinite(numVal)
+        ? Math.round(Math.min(10.0, Math.max(1.0, numVal)) * 100) / 100
+        : 5.0;
+    const history = Array.isArray(obj.history)
+      ? obj.history
+          .filter((h) => h && typeof h === "object")
+          .slice(-30)
+          .map((h) => ({
+            date: String(h.date ?? ts),
+            delta: Math.round((Number(h.delta) || 0) * 100) / 100,
+            reason: String(h.reason ?? "update").slice(0, 120),
+          }))
+      : [];
+    return {
+      systemKey,
+      level,
+      updatedAt:
+        typeof obj.updatedAt === "string" && obj.updatedAt.trim()
+          ? obj.updatedAt.trim()
+          : ts,
+      history,
+    };
+  }
+
+  async function getProgressionLevelsMap() {
+    const all = await progressionStore.getAll();
+    const byKey = new Map(all.map((r) => [r.systemKey, r]));
+    const out = {};
+    for (const sysKey of PROGRESSION_SYSTEM_KEYS) {
+      const existing = byKey.get(sysKey);
+      out[sysKey] = existing
+        ? normalizeProgressionEntry(sysKey, existing, existing.updatedAt ?? nowIso())
+        : {
+            systemKey: sysKey,
+            level: 5.0,
+            updatedAt: null,
+            history: [],
+          };
+    }
+    return out;
+  }
+
+  async function saveProgressionLevelsMap(mapInput = {}, reason = "manual") {
+    const clean = sanitizePlainValue(mapInput);
+    if (!clean || typeof clean !== "object" || Array.isArray(clean)) {
+      throw new Error("`progressionLevels` doit être un objet.");
+    }
+    const existingMap = await getProgressionLevelsMap();
+    const ts = nowIso();
+    const out = {};
+
+    for (const sysKey of PROGRESSION_SYSTEM_KEYS) {
+      const prev = existingMap[sysKey];
+      const rawVal = clean[sysKey];
+      if (rawVal === undefined) {
+        out[sysKey] = prev;
+        continue;
+      }
+      const nextEntry = normalizeProgressionEntry(sysKey, rawVal, ts);
+      const delta = Math.round((nextEntry.level - prev.level) * 100) / 100;
+      const nextHistory = [...(prev.history ?? [])];
+      if (delta !== 0 || nextHistory.length === 0) {
+        nextHistory.push({
+          date: ts,
+          delta,
+          reason: String(reason || "manual").slice(0, 120),
+        });
+      }
+      const saved = await progressionStore.put({
+        systemKey: sysKey,
+        level: nextEntry.level,
+        updatedAt:
+          typeof rawVal === "object" && rawVal !== null && typeof rawVal.updatedAt === "string"
+            ? rawVal.updatedAt
+            : ts,
+        history: nextHistory.slice(-30),
+      });
+      out[sysKey] = saved;
+    }
+    return out;
+  }
+
+  async function applyProgressionLevelDeltas(deltasMap = {}, reason = "auto_update") {
+    const clean = sanitizePlainValue(deltasMap);
+    const existingMap = await getProgressionLevelsMap();
+    const ts = nowIso();
+    const nextInput = {};
+
+    for (const sysKey of PROGRESSION_SYSTEM_KEYS) {
+      const delta = Number(clean?.[sysKey]);
+      if (!Number.isFinite(delta) || delta === 0) continue;
+      const prev = existingMap[sysKey];
+      const nextLevel =
+        Math.round(Math.min(10.0, Math.max(1.0, prev.level + delta)) * 100) / 100;
+      nextInput[sysKey] = {
+        level: nextLevel,
+        updatedAt: ts,
+        history: [
+          ...(prev.history ?? []),
+          {
+            date: ts,
+            delta: Math.round((nextLevel - prev.level) * 100) / 100,
+            reason: String(reason || "auto_update").slice(0, 120),
+          },
+        ].slice(-30),
+      };
+    }
+
+    return saveProgressionLevelsMap(nextInput, reason);
+  }
+
+  // --- CLOUD SYNC BUNDLE (LWW ZERO-SERVEUR, SANS SECRETS) ---
+  function maxUpdatedAtIso(candidates) {
+    let bestMs = 0;
+    let bestIso = null;
+    for (const raw of candidates) {
+      if (typeof raw !== "string" || !raw.trim()) continue;
+      const ms = Date.parse(raw);
+      if (Number.isFinite(ms) && ms > bestMs) {
+        bestMs = ms;
+        bestIso = raw;
+      }
+    }
+    return bestIso ?? nowIso();
+  }
+
+  async function exportCloudSyncBundle() {
+    const [
+      activeBlueprint,
+      goals,
+      mesocycles,
+      availabilityTemplate,
+      progressionLevels,
+      allDrafts,
+    ] = await Promise.all([
+      getActiveTrainingBlueprint(),
+      listGoals(),
+      listMesocycles(),
+      getAvailabilityTemplate("default"),
+      getProgressionLevelsMap(),
+      listWeeklyDrafts(),
+    ]);
+
+    const sortedDrafts = [...allDrafts]
+      .sort((a, b) => String(b.weekKey ?? "").localeCompare(String(a.weekKey ?? "")))
+      .slice(0, 4)
+      .map((d) => ({
+        weekKey: d.weekKey,
+        status: d.status,
+        modelType: d.modelType,
+        distributionMode: d.distributionMode,
+        updatedAt: d.updatedAt,
+        sessions: Array.isArray(d.sessions)
+          ? d.sessions.map((s) => ({
+              date: s.date,
+              slot: s.slot,
+              archetypeId: s.archetypeId,
+              category: s.category,
+              type: s.type,
+              name: s.name,
+              durationMin: s.durationMin,
+              icu_training_load: s.icu_training_load,
+              locked: Boolean(s.locked),
+              lockedManual: Boolean(s.lockedManual),
+              external_id: s.external_id,
+              transferApplied: s.transferApplied ?? null,
+            }))
+          : [],
+      }));
+
+    const timestamps = [
+      activeBlueprint?.updatedAt,
+      availabilityTemplate?.updatedAt,
+      ...goals.map((g) => g.updatedAt),
+      ...mesocycles.map((m) => m.updatedAt),
+      ...Object.values(progressionLevels).map((p) => p?.updatedAt),
+      ...sortedDrafts.map((d) => d.updatedAt),
+    ];
+
+    const bundle = {
+      schema: CLOUD_SYNC_SCHEMA,
+      updatedAt: maxUpdatedAtIso(timestamps),
+      activeBlueprint: activeBlueprint ?? null,
+      goals,
+      mesocycles,
+      availabilityTemplate: availabilityTemplate ?? null,
+      progressionLevels,
+      recentDrafts: sortedDrafts,
+    };
+
+    // Garde de taille stricte < 60 Ko pour stockage note Intervals.icu
+    const encoder = new TextEncoder();
+    if (encoder.encode(JSON.stringify(bundle)).byteLength > MAX_CLOUD_BUNDLE_BYTES) {
+      bundle.recentDrafts = bundle.recentDrafts.slice(0, 2);
+      for (const p of Object.values(bundle.progressionLevels)) {
+        if (p && Array.isArray(p.history)) p.history = p.history.slice(-5);
+      }
+    }
+    return sanitizePlainValue(bundle);
+  }
+
+  async function mergeCloudSyncBundle(remoteBundle) {
+    const clean = sanitizePlainValue(remoteBundle);
+    if (!clean || typeof clean !== "object" || Array.isArray(clean)) {
+      throw new Error("`remoteBundle` cloud invalide.");
+    }
+    if (clean.schema !== CLOUD_SYNC_SCHEMA) {
+      throw new Error(`Schéma cloud non reconnu : "${clean.schema}".`);
+    }
+
+    const counts = {
+      goals: 0,
+      mesocycles: 0,
+      blueprints: 0,
+      availability: 0,
+      progressionLevels: 0,
+      drafts: 0,
+    };
+
+    const isNewer = (remoteUpdatedAt, localUpdatedAt) => {
+      const rMs = Date.parse(String(remoteUpdatedAt ?? ""));
+      const lMs = Date.parse(String(localUpdatedAt ?? ""));
+      if (!Number.isFinite(rMs)) return !Number.isFinite(lMs);
+      if (!Number.isFinite(lMs)) return true;
+      return rMs > lMs;
+    };
+
+    // 1. Active blueprint (LWW)
+    if (clean.activeBlueprint && typeof clean.activeBlueprint === "object") {
+      const localBp = await getActiveTrainingBlueprint();
+      if (!localBp || isNewer(clean.activeBlueprint.updatedAt, localBp.updatedAt)) {
+        await saveTrainingBlueprint(clean.activeBlueprint, { createNewVersion: false });
+        counts.blueprints += 1;
+      }
+    }
+
+    // 2. Goals (LWW par id)
+    if (Array.isArray(clean.goals)) {
+      const localGoals = new Map((await listGoals()).map((g) => [g.id, g]));
+      for (const rg of clean.goals) {
+        if (!rg || typeof rg !== "object" || !rg.id) continue;
+        const lg = localGoals.get(rg.id);
+        if (!lg || isNewer(rg.updatedAt, lg.updatedAt)) {
+          await goalsStore.put(
+            normalizeGoalRecord(rg, rg.updatedAt || nowIso(), idGenerator, lg ?? null)
+          );
+          counts.goals += 1;
+        }
+      }
+    }
+
+    // 3. Mesocycles (LWW par id)
+    if (Array.isArray(clean.mesocycles)) {
+      const localMesos = new Map((await listMesocycles()).map((m) => [m.id, m]));
+      for (const rm of clean.mesocycles) {
+        if (!rm || typeof rm !== "object" || !rm.id) continue;
+        const lm = localMesos.get(rm.id);
+        if (!lm || isNewer(rm.updatedAt, lm.updatedAt)) {
+          await mesocyclesStore.put(
+            normalizeMesocycleRecord(rm, rm.updatedAt || nowIso(), idGenerator, lm ?? null)
+          );
+          counts.mesocycles += 1;
+        }
+      }
+    }
+
+    // 4. Availability template (LWW sur "default")
+    if (clean.availabilityTemplate && typeof clean.availabilityTemplate === "object") {
+      const localAvail = await getAvailabilityTemplate("default");
+      if (!localAvail || isNewer(clean.availabilityTemplate.updatedAt, localAvail.updatedAt)) {
+        const normAvail = normalizeAvailabilityTemplateRecord(
+          { ...clean.availabilityTemplate, id: "default" },
+          clean.availabilityTemplate.updatedAt || nowIso(),
+          idGenerator,
+          localAvail ?? null
+        );
+        if (clean.availabilityTemplate.isUserCustomized !== undefined) {
+          normAvail.isUserCustomized = Boolean(clean.availabilityTemplate.isUserCustomized);
+        }
+        await availabilityStore.put(normAvail);
+        counts.availability += 1;
+      }
+    }
+
+    // 5. Progression levels (LWW par filière)
+    if (clean.progressionLevels && typeof clean.progressionLevels === "object") {
+      const localProg = await getProgressionLevelsMap();
+      for (const sysKey of PROGRESSION_SYSTEM_KEYS) {
+        const rp = clean.progressionLevels[sysKey];
+        if (!rp || typeof rp !== "object") continue;
+        const lp = localProg[sysKey];
+        if (!lp?.updatedAt || isNewer(rp.updatedAt, lp.updatedAt)) {
+          await progressionStore.put(
+            normalizeProgressionEntry(sysKey, rp, rp.updatedAt || nowIso())
+          );
+          counts.progressionLevels += 1;
+        }
+      }
+    }
+
+    // 6. Recent drafts (LWW par weekKey)
+    if (Array.isArray(clean.recentDrafts)) {
+      for (const rd of clean.recentDrafts) {
+        if (!rd || typeof rd !== "object" || !rd.weekKey) continue;
+        const ld = await getWeeklyDraft(rd.weekKey);
+        if (!ld || isNewer(rd.updatedAt, ld.updatedAt)) {
+          await draftsStore.put(
+            normalizeWeeklyDraftRecord(rd, rd.updatedAt || nowIso(), ld ?? null)
+          );
+          counts.drafts += 1;
+        }
+      }
+    }
+
+    return {
+      merged: true,
+      updatedAt: clean.updatedAt ?? nowIso(),
+      counts,
+    };
+  }
+
   // --- FULL BACKUP EXPORT / IMPORT ---
   async function clearAllPlannerData() {
     await goalsStore.clear();
@@ -1672,6 +2150,7 @@ export function createPlannerStorage({
     await wellnessStore.clear();
     await syncMetaStore.clear();
     await blueprintsStore.clear();
+    await progressionStore.clear();
   }
 
   async function exportAllPlannerData({ pretty = true } = {}) {
@@ -1685,6 +2164,7 @@ export function createPlannerStorage({
       intervals_wellness,
       intervals_sync_meta,
       training_blueprints,
+      progression_levels,
     ] = await Promise.all([
       listGoals(),
       listMesocycles(),
@@ -1695,6 +2175,7 @@ export function createPlannerStorage({
       listIntervalsWellness(),
       syncMetaStore.getAll(),
       listTrainingBlueprints(),
+      progressionStore.getAll(),
     ]);
 
     const payload = {
@@ -1711,6 +2192,7 @@ export function createPlannerStorage({
         intervals_wellness,
         intervals_sync_meta,
         training_blueprints,
+        progression_levels,
       },
     };
 
@@ -1766,6 +2248,7 @@ export function createPlannerStorage({
       intervals_wellness: 0,
       intervals_sync_meta: 0,
       training_blueprints: 0,
+      progression_levels: 0,
     };
 
     if (Array.isArray(stores.goals)) {
@@ -1822,6 +2305,16 @@ export function createPlannerStorage({
         }
       }
     }
+    if (Array.isArray(stores.progression_levels)) {
+      for (const item of stores.progression_levels) {
+        if (item && typeof item === "object" && PROGRESSION_SYSTEM_KEYS.includes(item.systemKey)) {
+          await progressionStore.put(
+            normalizeProgressionEntry(item.systemKey, item, item.updatedAt || nowIso())
+          );
+          counts.progression_levels += 1;
+        }
+      }
+    }
 
     return counts;
   }
@@ -1863,6 +2356,11 @@ export function createPlannerStorage({
     listTrainingBlueprints,
     activateTrainingBlueprintVersion,
     deleteTrainingBlueprint,
+    getProgressionLevelsMap,
+    saveProgressionLevelsMap,
+    applyProgressionLevelDeltas,
+    exportCloudSyncBundle,
+    mergeCloudSyncBundle,
     exportAllPlannerData,
     importAllPlannerData,
     clearAllPlannerData,
@@ -1903,6 +2401,11 @@ export const getActiveTrainingBlueprint = defaultStorage.getActiveTrainingBluepr
 export const listTrainingBlueprints = defaultStorage.listTrainingBlueprints;
 export const activateTrainingBlueprintVersion = defaultStorage.activateTrainingBlueprintVersion;
 export const deleteTrainingBlueprint = defaultStorage.deleteTrainingBlueprint;
+export const getProgressionLevelsMap = defaultStorage.getProgressionLevelsMap;
+export const saveProgressionLevelsMap = defaultStorage.saveProgressionLevelsMap;
+export const applyProgressionLevelDeltas = defaultStorage.applyProgressionLevelDeltas;
+export const exportCloudSyncBundle = defaultStorage.exportCloudSyncBundle;
+export const mergeCloudSyncBundle = defaultStorage.mergeCloudSyncBundle;
 export const exportAllPlannerData = defaultStorage.exportAllPlannerData;
 export const importAllPlannerData = defaultStorage.importAllPlannerData;
 export const clearAllPlannerData = defaultStorage.clearAllPlannerData;

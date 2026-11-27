@@ -321,6 +321,20 @@
             <div id="today-sessions-list" class="sessions-stack"></div>
           </section>
 
+          <section class="surface-block" id="today-nutrition-panel">
+            <div class="section-head">
+              <div>
+                <h2 class="block-title">Nutrition 24h (Fuel for the Work Required)</h2>
+                <p class="block-sub">
+                  Cibles dynamiques pesco-végétariennes selon charge réelle/prévue &amp; veille J+1
+                </p>
+              </div>
+              <span id="today-nutrition-tier-badge" class="pill-badge">En attente</span>
+            </div>
+            <div id="today-nutrition-macros" class="subscores-strip tabular-num"></div>
+            <div id="today-nutrition-plates" class="sessions-stack"></div>
+          </section>
+
           <section class="surface-block">
             <div class="section-head">
               <div>
@@ -410,9 +424,46 @@
             <div id="coach-briefing-card" class="coach-box" hidden></div>
           </section>
 
+          <section class="surface-block" id="progression-levels-section">
+            <div class="section-head">
+              <div>
+                <h2 class="block-title">Progression Levels (1.0–10.0) par Filière</h2>
+                <p class="block-sub">
+                  Calibre la difficulté progressive des séances clés et s'ajuste selon la Boucle Fermée
+                </p>
+              </div>
+              <button type="button" id="infer-levels-btn" class="btn btn-secondary btn-sm">
+                Calibrer depuis mon historique 6 sem.
+              </button>
+            </div>
+            <div id="progression-levels-strip" class="subscores-strip tabular-num"></div>
+          </section>
+
+          <section class="surface-block" id="closed-loop-panel">
+            <div class="section-head">
+              <div>
+                <h2 class="block-title">Boucle Fermée Hebdomadaire (Prévu vs Réalisé)</h2>
+                <p class="block-sub">
+                  Compare les séances réalisées à ce jour et ré-optimise la fin de semaine sans rattrapage punitif
+                </p>
+              </div>
+              <div class="actions-row">
+                <button type="button" id="apply-closed-loop-levels-btn" class="btn btn-secondary btn-sm">
+                  Valider l'évolution des Levels
+                </button>
+                <button type="button" id="reoptimize-week-btn" class="btn btn-primary btn-sm">
+                  Ré-optimiser la fin de semaine (J..Dim)
+                </button>
+              </div>
+            </div>
+            <div id="closed-loop-summary" class="summary-strip tabular-num"></div>
+            <div id="closed-loop-alerts" class="badges-wrap"></div>
+            <div id="reoptimize-summary-box" class="info-banner" hidden></div>
+          </section>
+
           <details class="surface-block" id="availability-details">
             <summary class="block-summary">
-              Gabarit de Disponibilités Lun–Dim (Minutes, Sports, HT / kBox / Extérieur)
+              Gabarit de Disponibilités Lun–Dim (Minutes, Sports, Matériel &amp; Charge Cognitive)
             </summary>
             <div
               tabindex="0"
@@ -432,6 +483,8 @@
                     <th>HT</th>
                     <th>kBox</th>
                     <th>Extérieur</th>
+                    <th>Créneau Cognitif</th>
+                    <th class="num-col">Heures Cogn.</th>
                   </tr>
                 </thead>
                 <tbody id="availability-table-body"></tbody>
@@ -452,6 +505,42 @@
               </button>
             </div>
             <div id="weekly-grid" class="weekly-grid"></div>
+          </section>
+
+          <section class="surface-block" id="weekly-nutrition-panel">
+            <div class="section-head">
+              <div>
+                <h2 class="block-title">Ondulation Nutritionnelle 24h (Lun–Dim · Pesco-Végétarien)</h2>
+                <p class="block-sub">
+                  Fuel for the Work Required : recalculé sur le réalisé (séances manquées/prolongées) + pré-charge veille J+1
+                </p>
+              </div>
+            </div>
+            <div
+              tabindex="0"
+              role="region"
+              aria-labelledby="nutri-caption"
+              class="table-wrapper"
+            >
+              <table class="responsive-table" id="weekly-nutrition-table">
+                <caption id="nutri-caption" class="visually-hidden">
+                  Plan nutritionnel hebdomadaire sur 7 jours
+                </caption>
+                <thead>
+                  <tr>
+                    <th>Jour</th>
+                    <th>Source</th>
+                    <th>Typologie</th>
+                    <th class="num-col">Travail kJ</th>
+                    <th class="num-col">Glucides</th>
+                    <th class="num-col">Prot / Lip</th>
+                    <th class="num-col">Cible kcal</th>
+                    <th class="num-col">Eau / Na+</th>
+                  </tr>
+                </thead>
+                <tbody id="weekly-nutrition-table-body"></tbody>
+              </table>
+            </div>
           </section>
         </div>
       </section>
@@ -480,6 +569,7 @@
             <div id="diagnosis-metrics-grid" class="subscores-strip tabular-num"></div>
             <div id="diagnosis-strengths-row" class="badges-wrap"></div>
             <div id="diagnosis-limiters-row" class="badges-wrap"></div>
+            <div id="durability-ventilatory-strip" class="durability-grid" hidden></div>
           </section>
 
           <!-- ZONE 2 : AMORÇAGE LIBRE (OU VIDE) & QUESTIONNAIRE HYBRIDE 2 TEMPS -->
@@ -946,9 +1036,16 @@
               <div class="hairline-sep"></div>
 
               <div id="intervals-db-stats" class="snapshot-box tabular-num"></div>
+              <div id="cloud-sync-status-text" class="muted-text tabular-num">Sync multi-appareils : en attente</div>
               <div class="actions-row">
                 <button type="button" id="force-backfill-btn" class="btn btn-secondary btn-sm">
                   Forcer ré-import complet 365j
+                </button>
+                <button type="button" id="push-cloud-state-btn" class="btn btn-primary btn-sm">
+                  Pousser État Multi-Appareils [Intervals + Drive]
+                </button>
+                <button type="button" id="pull-cloud-state-btn" class="btn btn-ghost btn-sm">
+                  Récupérer État Multi-Appareils
                 </button>
               </div>
             </section>

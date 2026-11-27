@@ -12,28 +12,34 @@ import {
 } from "./plannerVault.js";
 import {
   activateTrainingBlueprintVersion,
+  applyProgressionLevelDeltas,
   buildAvailabilityFromFootprint,
   computeAthleteWeeklyFootprint,
   deleteGoal,
   deleteMesocycle,
   deleteTrainingBlueprint,
   exportAllPlannerData,
+  exportCloudSyncBundle,
   getActiveTrainingBlueprint,
   getAvailabilityTemplate,
   getIntervalsSyncMeta,
+  getProgressionLevelsMap,
   getSnapshot,
   getWeeklyDraft,
   importAllPlannerData,
+  inferInitialProgressionLevelsFromActivities,
   listGoals,
   listIntervalsActivities,
   listIntervalsWellness,
   listMesocycles,
   listTrainingBlueprints,
+  mergeCloudSyncBundle,
   recordWeeklyDraftPush,
   saveAvailabilityTemplate,
   saveGoal,
   saveIntervalsSyncMeta,
   saveMesocycle,
+  saveProgressionLevelsMap,
   saveSnapshot,
   saveTrainingBlueprint,
   saveWeeklyDraft,
@@ -45,16 +51,21 @@ import {
   computeCalendarDiff,
   fetchActivitiesWindow,
   fetchWellnessWindow,
+  pullCloudStateFromIntervals,
+  pushCloudStateToIntervals,
   pushWeeklyDraftToIntervals,
   syncIntervalsDatabase,
 } from "./intervalsPlannerClient.js";
 import {
   computeHorizonTrajectory,
   computeMultidimensionalReadiness,
+  evaluateWeeklyClosedLoop,
   generateWeeklyDraft,
   recalibrateDraftForToday,
+  reoptimizeRemainingWeek,
   resolveIsoWeekDates,
 } from "./plannerEngine.js";
+import { computeWeeklyNutritionPlan } from "./nutritionEngine.js";
 import {
   ARCHETYPES,
   ARCHETYPE_IDS,
@@ -118,7 +129,32 @@ const storageApiForSync = Object.freeze({
   listIntervalsWellness,
   getSnapshot,
   saveSnapshot,
+  mergeCloudSyncBundle,
 });
+
+const PROGRESSION_UI_META = Object.freeze([
+  { key: "sv1_durability", label: "SV1 Durabilité" },
+  { key: "tempo_sst", label: "Tempo / SST" },
+  { key: "sv2_tte", label: "Seuil TTE" },
+  { key: "vo2max", label: "VO2max" },
+  { key: "anaerobic_sprint", label: "Anaérobie / Sprint" },
+]);
+
+const ENGINE_SECTOR_TO_STORAGE_KEY = Object.freeze({
+  endurance: "sv1_durability",
+  tempo: "tempo_sst",
+  threshold: "sv2_tte",
+  vo2max: "vo2max",
+  sprint: "anaerobic_sprint",
+});
+
+const COGNITIVE_SLOT_OPTIONS = Object.freeze([
+  ["none", "Aucun"],
+  ["morning_grind", "Grind Matin"],
+  ["afternoon_grind", "Grind Après-midi"],
+  ["evening_grind", "Grind Soir"],
+  ["full_day_deep_work", "Deep Work Journée"],
+]);
 
 const state = {
   activeTab: "today",
@@ -137,6 +173,7 @@ const state = {
   weeklyDraft: null,
   remoteEvents: [],
   recentActivities48h: [],
+  allActivitiesCache: [],
   wellnessWindow: [],
   intervalsActivitiesCount: 0,
   intervalsWellnessCount: 0,
@@ -144,6 +181,11 @@ const state = {
   athleteFootprint: null,
   activeBlueprint: null,
   blueprintsHistory: [],
+  progressionLevels: {},
+  closedLoop: null,
+  nutritionPlan: null,
+  reoptimizeSummary: null,
+  cloudSyncStatus: "En attente (clé Intervals requise)",
   capacityDiagnosis: null,
   coreQuestions: [],
   followUpQuestions: [],
@@ -342,6 +384,90 @@ function setupDialogs() {
 // CALCULS TRAJECTOIRE & MODE PRÉVISUALISATION DÉMO (ZÉRO ÉCRITURE DB)
 // =========================================================================
 
+function toEngineProgressionLevels(levelsMap) {
+  const m = levelsMap ?? {};
+  return {
+    endurance: m.sv1_durability?.level ?? 5.0,
+    tempo: m.tempo_sst?.level ?? 5.0,
+    threshold: m.sv2_tte?.level ?? 5.0,
+    vo2max: m.vo2max?.level ?? 5.0,
+    sprint: m.anaerobic_sprint?.level ?? 5.0,
+  };
+}
+
+function resolveActiveMesocycleWeekIndex() {
+  const activeMeso =
+    state.mesocycles.find((m) => m.status === "active") ?? state.mesocycles[0];
+  if (!activeMeso?.startDate) return 1;
+  const diffDays = Math.floor(
+    (Date.parse(`${state.todayIso}T00:00:00Z`) -
+      Date.parse(`${activeMeso.startDate}T00:00:00Z`)) /
+      86400000
+  );
+  if (!Number.isFinite(diffDays) || diffDays < 0) return 1;
+  return Math.max(1, Math.min(8, Math.floor(diffDays / 7) + 1));
+}
+
+function recomputeClosedLoopAndNutrition() {
+  const activities = state.demoMode
+    ? state.demoActivities ?? state.recentActivities48h
+    : state.allActivitiesCache;
+
+  if (state.weeklyDraft) {
+    try {
+      state.closedLoop = evaluateWeeklyClosedLoop({
+        weeklyDraft: state.weeklyDraft,
+        completedActivities: activities,
+        weekIso: state.weekIso,
+        todayIso: state.todayIso,
+        progressionLevels: toEngineProgressionLevels(state.progressionLevels),
+      });
+    } catch {
+      state.closedLoop = null;
+    }
+  } else {
+    state.closedLoop = null;
+  }
+
+  try {
+    state.nutritionPlan = computeWeeklyNutritionPlan({
+      weeklyDraft: state.weeklyDraft ?? { weekKey: state.weekIso, sessions: [] },
+      completedActivities: activities,
+      athleteProfile: state.vault,
+      readinessResult: state.readinessResult,
+      todayIso: state.todayIso,
+    });
+  } catch {
+    state.nutritionPlan = null;
+  }
+}
+
+let autoCloudPushTimer = null;
+function scheduleAutoCloudPush() {
+  if (state.demoMode || !state.vault?.INTERVALS_API_KEY || navigator.onLine === false) {
+    return;
+  }
+  clearTimeout(autoCloudPushTimer);
+  autoCloudPushTimer = setTimeout(async () => {
+    try {
+      const bundle = await exportCloudSyncBundle();
+      const res = await pushCloudStateToIntervals({
+        athleteId: state.vault.INTERVALS_ATHLETE_ID || "0",
+        apiKey: state.vault.INTERVALS_API_KEY,
+        cloudBundle: bundle,
+        driveSyncInstance: driveSync,
+        driveWebhookUrl: state.vault.DRIVE_WEBHOOK_URL,
+        driveSecret: state.vault.DRIVE_WEBHOOK_SECRET,
+      });
+      state.cloudSyncStatus = `Auto-sync poussée (${res.updatedAt.slice(11, 16)}${res.driveBackedUp ? " · Intervals + Drive" : " · Intervals"})`;
+      renderSettingsTab();
+    } catch (err) {
+      state.cloudSyncStatus = `Auto-sync différée : ${err.message}`;
+      renderSettingsTab();
+    }
+  }, 1200);
+}
+
 function recomputeTrajectory() {
   const snapData = state.horizonSnapshot?.data ?? null;
   const latestWellness =
@@ -428,6 +554,24 @@ function enterDemoPreviewMode() {
       weeklyVolume: { avgWeeklyHours: state.athleteFootprint.weeklyHoursAvg },
       biomarkers60d: demoBaseline,
       athleteFootprint: state.athleteFootprint,
+      durabilityProfile: {
+        bucketsKjKg: [0, 15, 30, 45],
+        mmp5mByBucket: { 0: 385, 15: 372, 30: 356, 45: 334 },
+        mmp20mByBucket: { 0: 336, 15: 325, 30: 309, 45: 290 },
+        retention5mAt30KjKgPct: 96.4,
+        retention20mAt30KjKgPct: 92.0,
+        recommendedLateRideFactor: 0.94,
+      },
+      ventilatoryThresholds: {
+        sv1WattsObserved: 238,
+        sv1HrObserved: 144,
+        sv1VeLMin: 74,
+        sv1RfRpm: 27,
+        sv2WattsObserved: 312,
+        sv2HrObserved: 169,
+        sv2VeLMin: 118,
+        sv2RfRpm: 39,
+      },
     },
   };
 
@@ -479,6 +623,13 @@ function enterDemoPreviewMode() {
   state.availability = buildAvailabilityFromFootprint(state.athleteFootprint, {
     baseAvailability: buildDefaultAvailability(),
   });
+  state.progressionLevels = {
+    sv1_durability: { systemKey: "sv1_durability", level: 7.4, updatedAt: new Date().toISOString(), history: [] },
+    tempo_sst: { systemKey: "tempo_sst", level: 6.8, updatedAt: new Date().toISOString(), history: [] },
+    sv2_tte: { systemKey: "sv2_tte", level: 6.2, updatedAt: new Date().toISOString(), history: [] },
+    vo2max: { systemKey: "vo2max", level: 5.5, updatedAt: new Date().toISOString(), history: [] },
+    anaerobic_sprint: { systemKey: "anaerobic_sprint", level: 5.1, updatedAt: new Date().toISOString(), history: [] },
+  };
   state.capacityDiagnosis = computeCapacityGapDiagnosis({
     activities: demoActivities,
     wellness: state.wellnessWindow,
@@ -523,18 +674,23 @@ function enterDemoPreviewMode() {
     sisterAppUrls: state.vault.SISTER_APP_URLS,
     athleteFootprint: state.athleteFootprint,
     trainingBlueprint: state.activeBlueprint,
+    progressionLevels: toEngineProgressionLevels(state.progressionLevels),
+    horizonSnapshot: state.horizonSnapshot?.data ?? null,
+    mesocycleWeekIndex: resolveActiveMesocycleWeekIndex(),
     distributionMode: "TIZ",
     modelType: "POLARIZED",
   });
+  recomputeClosedLoopAndNutrition();
 
   renderAll();
-  showToast("Prévisualisation test UI active (25h/sem + Cadre v1) — aucune écriture locale.");
+  showToast("Prévisualisation test UI active (25h/sem + Cadre v1 + Nutrition) — aucune écriture locale.");
 }
 
 async function exitDemoPreviewMode() {
   state.demoMode = false;
   state.coachBriefing = null;
   state.blockReview = null;
+  state.reoptimizeSummary = null;
   state.coreQuestions = [];
   state.followUpQuestions = [];
   await reloadPlannerData();
@@ -688,7 +844,10 @@ function renderZScoreGauges(r) {
   panel.replaceChildren(...items);
 }
 
-function createSessionCard(session, { editable = false, index = -1 } = {}) {
+function createSessionCard(
+  session,
+  { editable = false, index = -1, closedLoopItem = null } = {}
+) {
   const isNote = session.category === "NOTE";
   const isManual = Boolean(session.lockedManual);
   const card = el(
@@ -713,11 +872,37 @@ function createSessionCard(session, { editable = false, index = -1 } = {}) {
   );
   card.append(meta);
 
+  const extraBadges = [];
+  if (closedLoopItem) {
+    const clMap = {
+      COMPLETED_COMPLIANT: ["is-green", "Conforme"],
+      COMPLETED_MODIFIED: ["is-amber", "Modifié"],
+      MISSED: ["is-red", "Manqué"],
+      UNPLANNED_EXTRA: ["is-info", "Extra"],
+      UPCOMING: ["is-locked", "À venir"],
+    };
+    const [cls, lbl] = clMap[closedLoopItem.status] ?? ["is-locked", closedLoopItem.status];
+    extraBadges.push(el("span", `pill-badge ${cls}`, lbl));
+  }
+  if (session.progressionLevel != null && !isNote) {
+    extraBadges.push(
+      el("span", "pill-badge is-info tabular-num", `Lv ${Number(session.progressionLevel).toFixed(1)}`)
+    );
+  }
+  if (session.wPrimeCheck && !isNote) {
+    const wp = session.wPrimeCheck;
+    extraBadges.push(
+      el(
+        "span",
+        `pill-badge tabular-num ${wp.autoAdjusted ? "is-amber" : "is-locked"}`,
+        `W' min ${wp.minBalancePct}%${wp.autoAdjusted ? " (Skiba ajusté)" : ""}`
+      )
+    );
+  }
   if (session.transferApplied && !isNote && !isManual) {
-    const tBadges = el("div", "badges-wrap");
     const ta = session.transferApplied;
     if (ta.placementMode === "fatigued_kj") {
-      tBadges.append(
+      extraBadges.push(
         el(
           "span",
           "pill-badge is-amber tabular-num",
@@ -725,7 +910,7 @@ function createSessionCard(session, { editable = false, index = -1 } = {}) {
         )
       );
     } else {
-      tBadges.append(el("span", "pill-badge is-info", "À frais"));
+      extraBadges.push(el("span", "pill-badge is-info", "À frais"));
     }
     const sigMap = {
       climbing_torque: "Couple 65rpm",
@@ -733,9 +918,13 @@ function createSessionCard(session, { editable = false, index = -1 } = {}) {
       steady_tte: "Seuil TTE",
     };
     if (ta.effortSignature && sigMap[ta.effortSignature]) {
-      tBadges.append(el("span", "pill-badge", sigMap[ta.effortSignature]));
+      extraBadges.push(el("span", "pill-badge", sigMap[ta.effortSignature]));
     }
-    card.append(tBadges);
+  }
+  if (extraBadges.length > 0) {
+    const badgesWrap = el("div", "badges-wrap");
+    badgesWrap.append(...extraBadges);
+    card.append(badgesWrap);
   }
 
   if (session.evolutionNote) {
@@ -903,6 +1092,8 @@ function renderTodayTab() {
     }
   }
 
+  renderTodayNutritionPanel();
+
   const sisterGrid = document.getElementById("sister-apps-grid");
   if (sisterGrid) {
     const urlMap = state.vault?.SISTER_APP_URLS ?? DEFAULT_SISTER_APP_URLS;
@@ -920,6 +1111,70 @@ function renderTodayTab() {
   }
 }
 
+function renderTodayNutritionPanel() {
+  const tierBadge = document.getElementById("today-nutrition-tier-badge");
+  const macrosEl = document.getElementById("today-nutrition-macros");
+  const platesEl = document.getElementById("today-nutrition-plates");
+  if (!tierBadge || !macrosEl || !platesEl) return;
+
+  const day =
+    state.nutritionPlan?.days?.find((d) => d.date === state.todayIso) ??
+    state.nutritionPlan?.days?.[0] ??
+    null;
+
+  if (!day) {
+    tierBadge.className = "pill-badge";
+    tierBadge.textContent = "En attente";
+    macrosEl.replaceChildren();
+    platesEl.replaceChildren(
+      el("p", "muted-text", "Générez ou synchronisez votre semaine pour calculer les cibles 24h.")
+    );
+    return;
+  }
+
+  const tierCls =
+    day.tierId === "HIGH_CARB_LOAD"
+      ? "is-red"
+      : day.tierId === "PERF_MODERATE_HIGH"
+        ? "is-amber"
+        : day.tierId === "AEROBIC_MODERATE"
+          ? "is-info"
+          : "is-green";
+  tierBadge.className = `pill-badge ${tierCls}`;
+  tierBadge.textContent = `${day.tierLabel}${day.nextDayPreloadBonus ? " · Bonus J+1" : ""}`;
+
+  const macroCells = [
+    ["Glucides", `${day.carbsG} g (${day.carbsPerKg} g/kg)`],
+    ["Protéines", `${day.proteinG} g (${day.proteinPerKg} g/kg)`],
+    ["Lipides", `${day.fatG} g (${day.fatPerKg} g/kg)`],
+    ["Énergie 24h", `${day.targetIntakeKcal} kcal (TDEE ${day.tdeeKcal})`],
+    ["Hydratation", `${day.waterLiters} L`],
+    ["Sodium", `${day.sodiumMg} mg`],
+  ];
+  macrosEl.replaceChildren(
+    ...macroCells.map(([lbl, val]) => {
+      const cell = el("div", "subscore-cell");
+      cell.append(el("span", "metric-label", lbl), el("strong", "kpi-val", val));
+      return cell;
+    })
+  );
+
+  const mt = day.mealTiming ?? {};
+  const windows = [
+    ["Pré-séance", mt.preWorkout],
+    ["Intra-effort", mt.intraWorkout],
+    ["Post 0–60 min", mt.postWorkout60m],
+    ["Assiettes journée (Pesco-Végétarien)", (mt.dailyPlatesPescoVeg ?? []).join(" · ")],
+  ];
+  platesEl.replaceChildren(
+    ...windows.map(([title, desc]) => {
+      const box = el("div", "transfer-row");
+      box.append(el("strong", "", title), el("span", "muted-text", desc || "—"));
+      return box;
+    })
+  );
+}
+
 function renderAvailabilityTable() {
   const tbody = document.getElementById("availability-table-body");
   if (!tbody || !state.availability) return;
@@ -929,6 +1184,8 @@ function renderAvailabilityTable() {
       availableMinutes: 60,
       allowedSports: ["Ride"],
       equipment: { ht: true, kbox: false, outdoor: true },
+      cognitiveLoadSlot: "none",
+      cognitiveHours: 0,
     };
     const tr = document.createElement("tr");
     tr.dataset.dayKey = dayKey;
@@ -967,14 +1224,202 @@ function renderAvailabilityTable() {
       return td;
     };
 
+    const tdCogSlot = el("td");
+    tdCogSlot.dataset.label = "Créneau Cognitif";
+    const cogSel = document.createElement("select");
+    cogSel.dataset.field = "cognitiveLoadSlot";
+    cogSel.setAttribute("aria-label", `${DAY_LABELS[dayKey]} Créneau Cognitif`);
+    for (const [val, lbl] of COGNITIVE_SLOT_OPTIONS) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = lbl;
+      cogSel.append(opt);
+    }
+    cogSel.value = d.cognitiveLoadSlot ?? "none";
+    tdCogSlot.append(cogSel);
+
+    const tdCogHours = el("td");
+    tdCogHours.dataset.label = "Heures Cogn.";
+    const cogHoursIn = document.createElement("input");
+    cogHoursIn.type = "number";
+    cogHoursIn.min = "0";
+    cogHoursIn.max = "14";
+    cogHoursIn.step = "0.5";
+    cogHoursIn.value = String(d.cognitiveHours ?? 0);
+    cogHoursIn.dataset.field = "cognitiveHours";
+    cogHoursIn.setAttribute("aria-label", `${DAY_LABELS[dayKey]} Heures Cogn.`);
+    tdCogHours.append(cogHoursIn);
+
     tr.append(
       tdDay,
       tdMin,
       tdSports,
       makeEquipCell("ht", "HT"),
       makeEquipCell("kbox", "kBox"),
-      makeEquipCell("outdoor", "Extérieur")
+      makeEquipCell("outdoor", "Extérieur"),
+      tdCogSlot,
+      tdCogHours
     );
+    return tr;
+  });
+
+  tbody.replaceChildren(...rows);
+}
+
+function renderProgressionLevelsStrip() {
+  const strip = document.getElementById("progression-levels-strip");
+  if (!strip) return;
+
+  const cards = PROGRESSION_UI_META.map(({ key, label }) => {
+    const entry = state.progressionLevels?.[key];
+    const level = Number(entry?.level ?? 5.0);
+    const cell = el("div", "subscore-cell");
+    const head = el("div", "prog-level-head");
+    head.append(
+      el("span", "metric-label", label),
+      el("strong", "kpi-val tabular-num", level.toFixed(1))
+    );
+    cell.append(head);
+
+    const btnRow = el("div", "prog-step-row");
+    const minusBtn = el("button", "btn btn-ghost btn-sm", "−0.5");
+    minusBtn.type = "button";
+    minusBtn.setAttribute("aria-label", `Diminuer ${label}`);
+    minusBtn.addEventListener("click", async () => {
+      await adjustSingleProgressionLevel(key, -0.5);
+    });
+
+    const plusBtn = el("button", "btn btn-ghost btn-sm", "+0.5");
+    plusBtn.type = "button";
+    plusBtn.setAttribute("aria-label", `Augmenter ${label}`);
+    plusBtn.addEventListener("click", async () => {
+      await adjustSingleProgressionLevel(key, 0.5);
+    });
+    btnRow.append(minusBtn, plusBtn);
+    cell.append(btnRow);
+    return cell;
+  });
+
+  strip.replaceChildren(...cards);
+}
+
+function renderClosedLoopPanel() {
+  const sumEl = document.getElementById("closed-loop-summary");
+  const alertsEl = document.getElementById("closed-loop-alerts");
+  const reoptBox = document.getElementById("reoptimize-summary-box");
+  if (!sumEl || !alertsEl) return;
+
+  const cl = state.closedLoop;
+  if (!cl) {
+    sumEl.replaceChildren(
+      el("span", "muted-text", "Générez un brouillon pour activer l'évaluation Prévu vs Réalisé.")
+    );
+    alertsEl.replaceChildren();
+  } else {
+    const vTss = cl.tssVariance >= 0 ? `+${cl.tssVariance}` : `${cl.tssVariance}`;
+    sumEl.replaceChildren(
+      el(
+        "span",
+        "pill-badge is-info",
+        `Réalisé : ${cl.actualHoursToDate}h / ${cl.actualTssToDate} TSS`
+      ),
+      el(
+        "span",
+        "pill-badge",
+        `Prévu à date : ${cl.plannedHoursToDate}h / ${cl.plannedTssToDate} TSS`
+      ),
+      el(
+        "span",
+        `pill-badge ${Math.abs(cl.tssVariance) <= 45 ? "is-green" : "is-amber"}`,
+        `Écart : ${vTss} TSS`
+      )
+    );
+
+    const badges = [];
+    if (cl.highDecouplingDetected) {
+      badges.push(el("span", "pill-badge is-red", "Alerte découplage Pa:Hr > 6 %"));
+    }
+    const missedCount = (cl.items ?? []).filter((i) => i.status === "MISSED").length;
+    if (missedCount > 0) {
+      badges.push(el("span", "pill-badge is-amber", `${missedCount} séance(s) manquée(s)`));
+    }
+    for (const [sec, delta] of Object.entries(cl.suggestedLevelDeltas ?? {})) {
+      if (delta !== 0) {
+        const sKey = ENGINE_SECTOR_TO_STORAGE_KEY[sec] ?? sec;
+        const lbl = PROGRESSION_UI_META.find((p) => p.key === sKey)?.label ?? sec;
+        badges.push(
+          el(
+            "span",
+            `pill-badge ${delta > 0 ? "is-green" : "is-amber"}`,
+            `${lbl} ${delta > 0 ? `+${delta}` : delta}`
+          )
+        );
+      }
+    }
+    if (badges.length === 0) {
+      badges.push(el("span", "pill-badge is-green", "Exécution nominale"));
+    }
+    alertsEl.replaceChildren(...badges);
+  }
+
+  if (reoptBox) {
+    const rs = state.reoptimizeSummary;
+    if (!rs) {
+      reoptBox.hidden = true;
+    } else {
+      reoptBox.hidden = false;
+      reoptBox.replaceChildren(
+        el(
+          "strong",
+          "",
+          `Fin de semaine ré-optimisée (${rs.remainingDates?.length ?? 0} j restants) :`
+        ),
+        el(
+          "div",
+          "muted-text tabular-num",
+          `Fait : ${rs.actualMinutesDone} min (${rs.actualTssDone} TSS) → Reste planifié : ${rs.remainingPlannedMin} min (${rs.remainingPlannedTss} TSS · plafond sécurité ${rs.remainingTargetTss} TSS).`
+        )
+      );
+    }
+  }
+}
+
+function renderWeeklyNutritionPanel() {
+  const tbody = document.getElementById("weekly-nutrition-table-body");
+  if (!tbody) return;
+
+  const days = state.nutritionPlan?.days ?? [];
+  if (days.length === 0) {
+    tbody.replaceChildren();
+    return;
+  }
+
+  const rows = days.map((d, idx) => {
+    const tr = document.createElement("tr");
+    const dayName = DAY_LABELS[DAY_KEYS[idx]] ?? "";
+    const sourceLbl =
+      d.source === "actual"
+        ? "Réel"
+        : d.source === "actual_missed"
+          ? "Manqué (0)"
+          : d.source === "actual_adjusted"
+            ? "Ajusté"
+            : "Prévu";
+    const cells = [
+      [`${dayName.slice(0, 3)} ${d.date.slice(5)}`, "Jour", false],
+      [sourceLbl, "Source", false],
+      [`${d.tierLabel}${d.nextDayPreloadBonus ? " (+J+1)" : ""}`, "Typologie", false],
+      [`${d.workKj} kJ`, "Travail kJ", true],
+      [`${d.carbsG} g (${d.carbsPerKg} g/kg)`, "Glucides", true],
+      [`${d.proteinG}g / ${d.fatG}g`, "Prot / Lip", true],
+      [`${d.targetIntakeKcal} kcal`, "Cible kcal", true],
+      [`${d.waterLiters}L / ${d.sodiumMg}mg`, "Eau / Na+", true],
+    ];
+    for (const [text, label, isNum] of cells) {
+      const td = el("td", isNum ? "num-col" : "", text);
+      td.dataset.label = label;
+      tr.append(td);
+    }
     return tr;
   });
 
@@ -1131,6 +1576,10 @@ function renderWeekTab() {
   const grid = document.getElementById("weekly-grid");
   if (!grid) return;
 
+  renderProgressionLevelsStrip();
+  renderClosedLoopPanel();
+  renderWeeklyNutritionPanel();
+
   let weekDates = [];
   try {
     weekDates = resolveIsoWeekDates(state.weekIso);
@@ -1138,6 +1587,7 @@ function renderWeekTab() {
     weekDates = [];
   }
 
+  const closedLoopItems = state.closedLoop?.items ?? [];
   const sessions = state.weeklyDraft?.sessions ?? [];
   const cols = weekDates.map((dateIso, idx) => {
     const col = el(
@@ -1163,7 +1613,19 @@ function renderWeekTab() {
       col.append(el("p", "muted-text", "Repos / OFF"));
     } else {
       for (const { s, sIdx } of daySessions) {
-        col.append(createSessionCard(s, { editable: true, index: sIdx }));
+        const matchedCl = closedLoopItems.find(
+          (it) =>
+            it.date === dateIso &&
+            ((s.external_id && it.plannedId === s.external_id) ||
+              it.plannedName === s.name)
+        );
+        col.append(
+          createSessionCard(s, {
+            editable: true,
+            index: sIdx,
+            closedLoopItem: matchedCl ?? null,
+          })
+        );
       }
     }
     return col;
@@ -1352,6 +1814,86 @@ function renderCapacityDiagnosis() {
     limiters.push(el("span", "pill-badge is-info", "Aucun facteur limitant critique détecté"));
   }
   limitersRow.replaceChildren(...limiters);
+
+  renderDurabilityVentilatoryStrip();
+}
+
+function renderDurabilityVentilatoryStrip() {
+  const strip = document.getElementById("durability-ventilatory-strip");
+  if (!strip) return;
+
+  const snapData = state.horizonSnapshot?.data ?? null;
+  const dur = snapData?.durabilityProfile ?? null;
+  const vt = snapData?.ventilatoryThresholds ?? null;
+  if (!dur && !vt) {
+    strip.hidden = true;
+    strip.replaceChildren();
+    return;
+  }
+
+  strip.hidden = false;
+  const cards = [];
+
+  if (dur) {
+    const ret20 = dur.retention20mAt30KjKgPct ?? dur.retentionAt30KjPct ?? null;
+    const ret5 = dur.retention5mAt30KjKgPct ?? null;
+    const c = el("div", "durability-card");
+    const head = el("div", "meta-row");
+    head.append(
+      el("strong", "", "Profil Durabilité Vekta (0 / 15 / 30 / 45 kJ/kg)"),
+      el(
+        "span",
+        `pill-badge ${(ret20 ?? 100) >= 90 ? "is-green" : "is-amber"} tabular-num`,
+        `Rétention 30 kJ/kg : 20m ${ret20 ?? "—"}%${ret5 != null ? ` · 5m ${ret5}%` : ""} · Facteur ×${dur.recommendedLateRideFactor ?? 1}`
+      )
+    );
+    const m5 = dur.mmp5mByBucket ?? {};
+    const m20 = dur.mmp20mByBucket ?? {};
+    c.append(
+      head,
+      el(
+        "div",
+        "muted-text tabular-num",
+        `MMP 5 min : ${m5[0] ?? "—"} W (0) · ${m5[15] ?? "—"} W (15) · ${m5[30] ?? "—"} W (30) · ${m5[45] ?? "—"} W (45 kJ/kg)`
+      ),
+      el(
+        "div",
+        "muted-text tabular-num",
+        `MMP 20 min : ${m20[0] ?? "—"} W (0) · ${m20[15] ?? "—"} W (15) · ${m20[30] ?? "—"} W (30) · ${m20[45] ?? "—"} W (45 kJ/kg)`
+      )
+    );
+    cards.push(c);
+  }
+
+  if (vt) {
+    const c = el("div", "durability-card");
+    const sv1Watts = vt.sv1WattsObserved ?? vt.sv1?.watts ?? vt.vt1?.watts;
+    const sv1Hr = vt.sv1HrObserved ?? vt.sv1?.hrBpm ?? vt.vt1?.hrBpm;
+    const sv1Ve = vt.sv1VeLMin ?? vt.sv1?.veLMin ?? vt.vt1?.veLMin;
+    const sv1Rf = vt.sv1RfRpm ?? vt.sv1?.rfRpm ?? vt.vt1?.rfRpm;
+
+    const sv2Watts = vt.sv2WattsObserved ?? vt.sv2?.watts ?? vt.vt2?.watts;
+    const sv2Hr = vt.sv2HrObserved ?? vt.sv2?.hrBpm ?? vt.vt2?.hrBpm;
+    const sv2Ve = vt.sv2VeLMin ?? vt.sv2?.veLMin ?? vt.vt2?.veLMin;
+    const sv2Rf = vt.sv2RfRpm ?? vt.sv2?.rfRpm ?? vt.vt2?.rfRpm;
+
+    c.append(
+      el("strong", "", "Calibration Ventilatoire TymeWear (SV1 / SV2)"),
+      el(
+        "div",
+        "muted-text tabular-num",
+        `SV1 : ${sv1Watts ?? "—"} W · ${sv1Hr ?? "—"} bpm ECG · VE ${sv1Ve ?? "—"} L/min · Rf ${sv1Rf ?? "—"} rpm`
+      ),
+      el(
+        "div",
+        "muted-text tabular-num",
+        `SV2 : ${sv2Watts ?? "—"} W · ${sv2Hr ?? "—"} bpm ECG · VE ${sv2Ve ?? "—"} L/min · Rf ${sv2Rf ?? "—"} rpm`
+      )
+    );
+    cards.push(c);
+  }
+
+  strip.replaceChildren(...cards);
 }
 
 function renderQuestionCards(container, questions, selectedMap, notesMap, onSelect) {
@@ -1930,7 +2472,7 @@ function renderSettingsTab() {
       el(
         "strong",
         "",
-        `Base Locale IndexedDB v2 : ${state.intervalsActivitiesCount} activités · ${state.intervalsWellnessCount} jours wellness`
+        `Base Locale IndexedDB v4 : ${state.intervalsActivitiesCount} activités · ${state.intervalsWellnessCount} jours wellness`
       ),
       el(
         "span",
@@ -1947,6 +2489,11 @@ function renderSettingsTab() {
           : "Empreinte 8 sem. : en attente de données."
       )
     );
+  }
+
+  const cloudStatus = document.getElementById("cloud-sync-status-text");
+  if (cloudStatus) {
+    cloudStatus.textContent = `Sync multi-appareils : ${state.cloudSyncStatus || "en attente"}`;
   }
 
   const sisterContainer = document.getElementById("sister-urls-inputs");
@@ -2020,6 +2567,7 @@ async function reloadPlannerData() {
     syncMeta,
     activeBlueprint,
     blueprintsHistory,
+    progressionLevels,
   ] = await Promise.all([
     listGoals(),
     listMesocycles(),
@@ -2031,6 +2579,7 @@ async function reloadPlannerData() {
     getIntervalsSyncMeta(),
     getActiveTrainingBlueprint(),
     listTrainingBlueprints(),
+    getProgressionLevelsMap(),
   ]);
 
   state.goals = goals;
@@ -2039,11 +2588,27 @@ async function reloadPlannerData() {
     avail ?? (await saveAvailabilityTemplate(buildDefaultAvailability()));
   state.weeklyDraft = draft;
   state.horizonSnapshot = snap;
+  state.allActivitiesCache = allActivities;
   state.intervalsActivitiesCount = allActivities.length;
   state.intervalsWellnessCount = allWellness.length;
   state.intervalsSyncMeta = syncMeta;
   state.activeBlueprint = activeBlueprint;
   state.blueprintsHistory = blueprintsHistory;
+
+  const neverCalibrated = Object.values(progressionLevels).every(
+    (entry) => entry && entry.updatedAt === null
+  );
+  if (neverCalibrated && allActivities.length > 0) {
+    const inferred = inferInitialProgressionLevelsFromActivities(
+      allActivities,
+      state.vault,
+      { nowIso: state.todayIso }
+    );
+    state.progressionLevels = await saveProgressionLevelsMap(inferred, "auto_init_6w");
+  } else {
+    state.progressionLevels = progressionLevels;
+  }
+
   state.wellnessWindow = allWellness.slice(-90);
   state.athleteFootprint =
     allActivities.length > 0
@@ -2079,6 +2644,7 @@ async function reloadPlannerData() {
   }
 
   recomputeTrajectory();
+  recomputeClosedLoopAndNutrition();
   renderAll();
 }
 
@@ -2144,6 +2710,10 @@ async function runIntervalsSync({ forceBackfill = false, silentNoKey = false } =
       storageApi: storageApiForSync,
       fullBackfillDays: 365,
       wellnessDays: 180,
+      syncCloudState: true,
+      driveSyncInstance: driveSync,
+      driveWebhookUrl: state.vault.DRIVE_WEBHOOK_URL,
+      driveSecret: state.vault.DRIVE_WEBHOOK_SECRET,
     });
 
     if (syncRes.profile?.ftpW || syncRes.profile?.weightKg) {
@@ -2151,6 +2721,12 @@ async function runIntervalsSync({ forceBackfill = false, silentNoKey = false } =
         ...(syncRes.profile.ftpW ? { ftpW: syncRes.profile.ftpW } : {}),
         ...(syncRes.profile.weightKg ? { weightKg: syncRes.profile.weightKg } : {}),
       });
+    }
+
+    if (syncRes.cloudSync?.found) {
+      state.cloudSyncStatus = `État fusionné (${syncRes.cloudSync.source} · ${String(syncRes.cloudSync.updatedAt || "").slice(0, 16)})`;
+    } else if (syncRes.cloudSync?.ok) {
+      state.cloudSyncStatus = "Aucune note cloud distante (prêt à pousser)";
     }
 
     state.remoteEvents = syncRes.plannedEvents ?? [];
@@ -2251,6 +2827,30 @@ function openPublishPreviewDialog() {
 // =========================================================================
 // ÉVÉNEMENTS UI & FORMULAIRES
 // =========================================================================
+
+async function adjustSingleProgressionLevel(sysKey, delta) {
+  if (state.demoMode) {
+    const prev = Number(state.progressionLevels?.[sysKey]?.level ?? 5.0);
+    const next = Math.round(Math.min(10, Math.max(1, prev + delta)) * 10) / 10;
+    state.progressionLevels[sysKey] = {
+      ...(state.progressionLevels[sysKey] ?? { systemKey: sysKey, history: [] }),
+      level: next,
+      updatedAt: new Date().toISOString(),
+    };
+    renderWeekTab();
+    showToast(`Niveau ${sysKey} ajusté à ${next.toFixed(1)} (démo).`);
+    return;
+  }
+  state.progressionLevels = await applyProgressionLevelDeltas(
+    { [sysKey]: delta },
+    "manual_step"
+  );
+  renderWeekTab();
+  scheduleAutoCloudPush();
+  showToast(
+    `Niveau ajusté : ${Number(state.progressionLevels[sysKey]?.level ?? 5).toFixed(1)}.`
+  );
+}
 
 function bindEvents() {
   window.addEventListener("online", renderTopbarStatus);
@@ -2354,9 +2954,11 @@ function bindEvents() {
     const val = e.currentTarget.value.trim();
     if (/^\d{4}-W(0[1-9]|[1-4]\d|5[0-3])$/.test(val)) {
       state.weekIso = val;
+      state.reoptimizeSummary = null;
       if (!state.demoMode) {
         state.weeklyDraft = await getWeeklyDraft(val);
       }
+      recomputeClosedLoopAndNutrition();
       renderWeekTab();
     }
   });
@@ -2368,6 +2970,8 @@ function bindEvents() {
       const key = tr.dataset.dayKey;
       const minEl = tr.querySelector('[data-field="availableMinutes"]');
       const spEl = tr.querySelector('[data-field="allowedSports"]');
+      const cogSlotEl = tr.querySelector('[data-field="cognitiveLoadSlot"]');
+      const cogHoursEl = tr.querySelector('[data-field="cognitiveHours"]');
       nextDays[key] = {
         availableMinutes: Number(minEl?.value) || 0,
         allowedSports: String(spEl?.value ?? "Ride")
@@ -2379,6 +2983,8 @@ function bindEvents() {
           kbox: Boolean(tr.querySelector('[data-field="eq_kbox"]')?.checked),
           outdoor: Boolean(tr.querySelector('[data-field="eq_outdoor"]')?.checked),
         },
+        cognitiveLoadSlot: String(cogSlotEl?.value ?? "none"),
+        cognitiveHours: Math.max(0, Math.min(14, Number(cogHoursEl?.value) || 0)),
       };
     }
     const nextTemplate = {
@@ -2390,7 +2996,8 @@ function bindEvents() {
     state.availability = state.demoMode
       ? nextTemplate
       : await saveAvailabilityTemplate(nextTemplate);
-    showToast("Gabarit hebdomadaire enregistré.");
+    scheduleAutoCloudPush();
+    showToast("Gabarit hebdomadaire et charge cognitive enregistrés.");
   });
 
   document.getElementById("calibrate-avail-btn")?.addEventListener("click", async () => {
@@ -2406,6 +3013,7 @@ function bindEvents() {
       ? calibrated
       : await saveAvailabilityTemplate(calibrated);
     renderWeekTab();
+    scheduleAutoCloudPush();
     showToast(
       `Disponibilités calibrées sur ${state.athleteFootprint.weeklyHoursAvg} h/sem.`
     );
@@ -2428,11 +3036,16 @@ function bindEvents() {
       sisterAppUrls: state.vault.SISTER_APP_URLS,
       athleteFootprint: state.athleteFootprint,
       trainingBlueprint: state.activeBlueprint,
+      progressionLevels: toEngineProgressionLevels(state.progressionLevels),
+      horizonSnapshot: state.horizonSnapshot?.data ?? null,
+      mesocycleWeekIndex: resolveActiveMesocycleWeekIndex(),
       overrideModelType: state.weekModelOverridden,
       distributionMode,
       modelType,
     });
     state.weeklyDraft = state.demoMode ? draft : await saveWeeklyDraft(draft);
+    state.reoptimizeSummary = null;
+    recomputeClosedLoopAndNutrition();
     const diffBox = document.getElementById("recalibrate-diff-box");
     if (diffBox) diffBox.hidden = true;
     renderAll();
@@ -2454,6 +3067,7 @@ function bindEvents() {
     state.weeklyDraft = state.demoMode
       ? updatedDraft
       : await saveWeeklyDraft(updatedDraft);
+    recomputeClosedLoopAndNutrition();
     const diffBox = document.getElementById("recalibrate-diff-box");
     if (diffBox) {
       diffBox.hidden = false;
@@ -2469,6 +3083,115 @@ function bindEvents() {
       }
     }
     renderAll();
+  });
+
+  document.getElementById("infer-levels-btn")?.addEventListener("click", async () => {
+    const acts = state.demoMode
+      ? state.demoActivities ?? state.recentActivities48h
+      : state.allActivitiesCache;
+    const inferred = inferInitialProgressionLevelsFromActivities(acts, state.vault, {
+      nowIso: state.todayIso,
+    });
+    if (state.demoMode) {
+      for (const [k, v] of Object.entries(inferred)) {
+        state.progressionLevels[k] = {
+          systemKey: k,
+          level: v,
+          updatedAt: new Date().toISOString(),
+          history: [],
+        };
+      }
+      renderWeekTab();
+      showToast("Progression Levels calibrés sur historique 6 sem. (démo).");
+      return;
+    }
+    state.progressionLevels = await saveProgressionLevelsMap(
+      inferred,
+      "manual_infer_6w"
+    );
+    recomputeClosedLoopAndNutrition();
+    renderWeekTab();
+    scheduleAutoCloudPush();
+    showToast("Progression Levels calibrés depuis les 6 dernières semaines.");
+  });
+
+  document.getElementById("apply-closed-loop-levels-btn")?.addEventListener("click", async () => {
+    if (!state.closedLoop) {
+      showToast("Aucune évaluation Boucle Fermée disponible.", true);
+      return;
+    }
+    const storageDeltas = {};
+    for (const [sec, delta] of Object.entries(state.closedLoop.suggestedLevelDeltas ?? {})) {
+      if (delta !== 0 && ENGINE_SECTOR_TO_STORAGE_KEY[sec]) {
+        storageDeltas[ENGINE_SECTOR_TO_STORAGE_KEY[sec]] = delta;
+      }
+    }
+    if (Object.keys(storageDeltas).length === 0) {
+      showToast("Aucun ajustement de Level requis cette semaine.");
+      return;
+    }
+    if (state.demoMode) {
+      for (const [k, d] of Object.entries(storageDeltas)) {
+        const cur = Number(state.progressionLevels?.[k]?.level ?? 5.0);
+        state.progressionLevels[k] = {
+          systemKey: k,
+          level: Math.round(Math.min(10, Math.max(1, cur + d)) * 10) / 10,
+          updatedAt: new Date().toISOString(),
+          history: [],
+        };
+      }
+      renderWeekTab();
+      showToast("Évolution des Levels appliquée (démo).");
+      return;
+    }
+    state.progressionLevels = await applyProgressionLevelDeltas(
+      storageDeltas,
+      `closed_loop_${state.weekIso}`
+    );
+    recomputeClosedLoopAndNutrition();
+    renderWeekTab();
+    scheduleAutoCloudPush();
+    showToast("Évolution des Progression Levels validée et sauvegardée.");
+  });
+
+  document.getElementById("reoptimize-week-btn")?.addEventListener("click", async () => {
+    if (!state.weeklyDraft) {
+      showToast("Générez d'abord un brouillon hebdomadaire.", true);
+      return;
+    }
+    const acts = state.demoMode
+      ? state.demoActivities ?? state.recentActivities48h
+      : state.allActivitiesCache;
+    const { updatedDraft, replanSummary } = reoptimizeRemainingWeek({
+      weeklyDraft: state.weeklyDraft,
+      completedActivities: acts,
+      todayIso: state.todayIso,
+      trajectoryContext: state.trajectoryContext,
+      availabilityTemplate: state.availability,
+      readinessResult: state.readinessResult,
+      trainingBlueprint: state.activeBlueprint,
+      existingRemoteEvents: state.remoteEvents,
+      athleteProfile: state.vault,
+      athleteFootprint: state.athleteFootprint,
+      sisterAppUrls: state.vault.SISTER_APP_URLS,
+      progressionLevels: toEngineProgressionLevels(state.progressionLevels),
+      horizonSnapshot: state.horizonSnapshot?.data ?? null,
+    });
+    const saveableDraft = {
+      ...updatedDraft,
+      status: "modified",
+      reoptimizedFromClosedLoop: true,
+    };
+    state.weeklyDraft = state.demoMode
+      ? saveableDraft
+      : await saveWeeklyDraft(saveableDraft);
+    state.reoptimizeSummary = replanSummary;
+    recomputeClosedLoopAndNutrition();
+    renderAll();
+    if (!state.demoMode) scheduleAutoCloudPush();
+    showToast(
+      `Fin de semaine ré-optimisée (${replanSummary.newSessionsCount} créneaux restants).`
+    );
   });
 
   document.getElementById("enrich-gemini-btn")?.addEventListener("click", async () => {
@@ -2750,6 +3473,7 @@ function bindEvents() {
     state.coreQuestions = [];
     state.followUpQuestions = [];
     await reloadPlannerData();
+    scheduleAutoCloudPush();
     showToast(`Cadre d'entraînement v${savedBp.versionNumber} activé et enregistré.`);
   });
 
@@ -2771,6 +3495,7 @@ function bindEvents() {
     }
     await activateTrainingBlueprintVersion(selectedId);
     await reloadPlannerData();
+    scheduleAutoCloudPush();
     showToast(`Version v${state.activeBlueprint?.versionNumber ?? "?"} restaurée.`);
   });
 
@@ -2819,6 +3544,7 @@ function bindEvents() {
       await activateTrainingBlueprintVersion(remaining[0].id);
     }
     await reloadPlannerData();
+    scheduleAutoCloudPush();
     showToast(
       state.activeBlueprint
         ? `Version v${deletedVersion} supprimée · retour sur v${state.activeBlueprint.versionNumber}.`
@@ -2864,6 +3590,7 @@ function bindEvents() {
       { createNewVersion: false }
     );
     await reloadPlannerData();
+    scheduleAutoCloudPush();
     showToast(`Directives v${state.activeBlueprint?.versionNumber} enregistrées sur place.`);
   });
 
@@ -2884,11 +3611,16 @@ function bindEvents() {
       sisterAppUrls: state.vault.SISTER_APP_URLS,
       athleteFootprint: state.athleteFootprint,
       trainingBlueprint: state.activeBlueprint,
+      progressionLevels: toEngineProgressionLevels(state.progressionLevels),
+      horizonSnapshot: state.horizonSnapshot?.data ?? null,
+      mesocycleWeekIndex: resolveActiveMesocycleWeekIndex(),
       overrideModelType: false,
       distributionMode,
       modelType: state.activeBlueprint.engineDirectives?.intensityModel ?? "POLARIZED",
     });
     state.weeklyDraft = state.demoMode ? draft : await saveWeeklyDraft(draft);
+    state.reoptimizeSummary = null;
+    recomputeClosedLoopAndNutrition();
     const diffBox = document.getElementById("recalibrate-diff-box");
     if (diffBox) diffBox.hidden = true;
     renderAll();
@@ -2946,6 +3678,7 @@ function bindEvents() {
     await saveGoal(payload);
     resetGoalFormEditState();
     await reloadPlannerData();
+    scheduleAutoCloudPush();
     showToast(editingId ? "Objectif mis à jour." : "Objectif ajouté.");
   });
 
@@ -2979,7 +3712,63 @@ function bindEvents() {
     await saveMesocycle(payload);
     resetMesocycleFormEditState();
     await reloadPlannerData();
+    scheduleAutoCloudPush();
     showToast(editingId ? "Mésocycle mis à jour." : "Mésocycle créé.");
+  });
+
+  document.getElementById("push-cloud-state-btn")?.addEventListener("click", async () => {
+    if (!state.vault.INTERVALS_API_KEY) {
+      showToast("Intervals API Key requise pour pousser l'état multi-appareils.", true);
+      return;
+    }
+    try {
+      const bundle = await exportCloudSyncBundle();
+      const res = await pushCloudStateToIntervals({
+        athleteId: state.vault.INTERVALS_ATHLETE_ID || "0",
+        apiKey: state.vault.INTERVALS_API_KEY,
+        cloudBundle: bundle,
+        driveSyncInstance: driveSync,
+        driveWebhookUrl: state.vault.DRIVE_WEBHOOK_URL,
+        driveSecret: state.vault.DRIVE_WEBHOOK_SECRET,
+      });
+      state.cloudSyncStatus = `Poussé (${res.updatedAt.slice(11, 16)} · ${Math.round(res.byteLength / 1024)} Ko${res.driveBackedUp ? " · Intervals + Drive" : ""})`;
+      renderSettingsTab();
+      showToast("État multi-appareils poussé vers Intervals.icu.");
+    } catch (err) {
+      state.cloudSyncStatus = `Erreur push : ${err.message}`;
+      renderSettingsTab();
+      showToast(`Erreur push cloud : ${err.message}`, true);
+    }
+  });
+
+  document.getElementById("pull-cloud-state-btn")?.addEventListener("click", async () => {
+    if (!state.vault.INTERVALS_API_KEY) {
+      showToast("Intervals API Key requise pour récupérer l'état multi-appareils.", true);
+      return;
+    }
+    try {
+      const res = await pullCloudStateFromIntervals({
+        athleteId: state.vault.INTERVALS_ATHLETE_ID || "0",
+        apiKey: state.vault.INTERVALS_API_KEY,
+        driveSyncInstance: driveSync,
+        driveWebhookUrl: state.vault.DRIVE_WEBHOOK_URL,
+        driveSecret: state.vault.DRIVE_WEBHOOK_SECRET,
+      });
+      if (!res.found || !res.bundle) {
+        state.cloudSyncStatus = "Aucune sauvegarde cloud distante trouvée";
+        renderSettingsTab();
+        showToast("Aucun état multi-appareils trouvé sur Intervals/Drive.", true);
+        return;
+      }
+      await mergeCloudSyncBundle(res.bundle);
+      state.cloudSyncStatus = `Récupéré & fusionné (${res.source} · ${String(res.updatedAt || "").slice(0, 16)})`;
+      await reloadPlannerData();
+      showToast(`État multi-appareils fusionné depuis ${res.source}.`);
+    } catch (err) {
+      state.cloudSyncStatus = `Erreur pull : ${err.message}`;
+      renderSettingsTab();
+      showToast(`Erreur pull cloud : ${err.message}`, true);
+    }
   });
 
   document.getElementById("pull-drive-snapshot-btn")?.addEventListener("click", async () => {

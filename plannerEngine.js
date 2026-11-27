@@ -951,6 +951,29 @@ function normalizeEngineDirectives(rawDirectives) {
   };
 }
 
+const VALID_COGNITIVE_SLOTS = new Set([
+  "none",
+  "morning_grind",
+  "afternoon_grind",
+  "evening_grind",
+  "full_day_deep_work",
+]);
+
+function normalizeCognitiveSlot(val) {
+  const s = String(val ?? "none").toLowerCase().trim();
+  return VALID_COGNITIVE_SLOTS.has(s) ? s : "none";
+}
+
+function resolveCognitiveTiming(slot, defaultHour) {
+  if (slot === "afternoon_grind" || slot === "evening_grind") {
+    return { startHour: 8, startMinute: 30 };
+  }
+  if (slot === "morning_grind") {
+    return { startHour: 17, startMinute: 30 };
+  }
+  return { startHour: defaultHour, startMinute: 0 };
+}
+
 /**
  * Construit un libellé court reliant la séance générée à l'existant et à l'objectif.
  */
@@ -963,6 +986,7 @@ function buildSessionEvolutionNote({
   trajectoryContext,
   directives = null,
   transferApplied = null,
+  cognitiveLoadSlot = "none",
 }) {
   const baseLabel =
     dayTypicalMin !== null
@@ -970,6 +994,15 @@ function buildSessionEvolutionNote({
       : footprint?.weeklyHoursAvg
         ? `Base ${Math.round(footprint.weeklyHoursAvg * 10) / 10}h/sem`
         : "Calibrage trajectoire";
+
+  const cogNote =
+    cognitiveLoadSlot === "afternoon_grind" || cognitiveLoadSlot === "evening_grind"
+      ? ` · Placé à 08h30 avant ${cognitiveLoadSlot} (préservation préfrontale)`
+      : cognitiveLoadSlot === "morning_grind"
+        ? " · Placé à 17h30 après morning_grind + NSDR"
+        : cognitiveLoadSlot === "full_day_deep_work"
+          ? " · Jour deep work allégé"
+          : "";
 
   if (directives && transferApplied) {
     const placeTxt =
@@ -982,15 +1015,15 @@ function buildSessionEvolutionNote({
     );
     const blockTxt = blockMatch ? blockMatch[1] : formatIcuDuration(durationMin);
     if (slotType === "LONG_Z1") {
-      return `${baseLabel} · Cadre : Sortie longue ${formatIcuDuration(durationMin)} ${placeTxt}`;
+      return `${baseLabel} · Cadre : Sortie longue ${formatIcuDuration(durationMin)} ${placeTxt}${cogNote}`;
     }
     if (slotType === "KEY_Z2" || slotType === "KEY_Z3") {
-      return `${baseLabel} · Cadre : ${compiledName.split("·")[0].trim()} ${blockTxt} ${placeTxt}`;
+      return `${baseLabel} · Cadre : ${compiledName.split("·")[0].trim()} ${blockTxt} ${placeTxt}${cogNote}`;
     }
     if (slotType === "KBOX_STRENGTH") {
-      return `${baseLabel} · Cadre : Force kBox (${directives.primaryLimiter})`;
+      return `${baseLabel} · Cadre : Force kBox (${directives.primaryLimiter})${cogNote}`;
     }
-    return `${baseLabel} · Cadre : Endurance SV1 (${formatIcuDuration(durationMin)})`;
+    return `${baseLabel} · Cadre : Endurance SV1 (${formatIcuDuration(durationMin)})${cogNote}`;
   }
 
   const physioGaps = Array.isArray(trajectoryContext?.goalGaps)
@@ -1011,17 +1044,17 @@ function buildSessionEvolutionNote({
     : "SV2/FTP";
 
   if (slotType === "LONG_Z1") {
-    return `${baseLabel} · Sortie longue ${formatIcuDuration(durationMin)} (durabilité & oxydation lipidique)`;
+    return `${baseLabel} · Sortie longue ${formatIcuDuration(durationMin)} (durabilité & oxydation lipidique)${cogNote}`;
   }
   if (slotType === "KEY_Z2" || slotType === "KEY_Z3") {
     const blockMatch = String(compiledName ?? "").match(/\b(\d+x\d+m|30\/15|Tabata)\b/i);
     const blockTxt = blockMatch ? blockMatch[1] : slotType === "KEY_Z3" ? "VO2max" : "Seuil/SST";
-    return `${baseLabel} · Évolution ${physioLabel} : +${blockTxt} intégré sur socle SV1 (${formatIcuDuration(durationMin)})`;
+    return `${baseLabel} · Évolution ${physioLabel} : +${blockTxt} intégré sur socle SV1 (${formatIcuDuration(durationMin)})${cogNote}`;
   }
   if (slotType === "KBOX_STRENGTH") {
-    return `${baseLabel} · Force excentrique flywheel & résilience musculo-tendineuse`;
+    return `${baseLabel} · Force excentrique flywheel & résilience musculo-tendineuse${cogNote}`;
   }
-  return `${baseLabel} · Consolidation aérobie SV1 (${formatIcuDuration(durationMin)})`;
+  return `${baseLabel} · Consolidation aérobie SV1 (${formatIcuDuration(durationMin)})${cogNote}`;
 }
 
 /**
@@ -1552,6 +1585,11 @@ export function allocateWeeklyPlan(input) {
     const safeMaxMin = clip(Math.round(finiteOrNull(d?.maxMinutes) ?? 0), 0, 1440);
     const safeCog = clip(finiteOrNull(d?.cognitiveLoadExpected) ?? 30, 0, 100);
     const safeHour = clip(Math.round(finiteOrNull(d?.startHourDefault) ?? 18), 0, 23);
+    const cognitiveLoadSlot = normalizeCognitiveSlot(d?.cognitiveLoadSlot);
+    const cognitiveHours = clip(finiteOrNull(d?.cognitiveHours) ?? 0, 0, 14);
+    const isHeavyDeepWork =
+      cognitiveLoadSlot === "full_day_deep_work" || cognitiveHours >= 6;
+    const timing = resolveCognitiveTiming(cognitiveLoadSlot, safeHour);
     return {
       dayIndex: d?.dayIndex ?? idx,
       dateISO: d?.dateISO,
@@ -1560,14 +1598,18 @@ export function allocateWeeklyPlan(input) {
       allowedSports: new Set(Array.isArray(d?.allowedSports) ? d.allowedSports : ["Ride"]),
       availableEquipment: new Set(Array.isArray(d?.availableEquipment) ? d.availableEquipment : []),
       cogLoad: safeCog,
-      startHour: safeHour,
+      cognitiveLoadSlot,
+      cognitiveHours,
+      isHeavyDeepWork,
+      startHour: timing.startHour,
+      startMinute: timing.startMinute,
       events: [],
       notes: [],
       tssUsed: 0,
     };
   });
 
-  const absHour = (dayIdx, hour = 18) => dayIdx * 24 + hour;
+  const absHour = (dayIdx, hour = 18, minute = 0) => dayIdx * 24 + hour + minute / 60;
   const keyHours = [];
   const tier3Hours = [];
   const kboxHours = [];
@@ -1576,7 +1618,11 @@ export function allocateWeeklyPlan(input) {
     if (!prev || typeof prev !== "object") continue;
     const prevDay = finiteOrNull(prev.dayIndex);
     if (prevDay === null) continue;
-    const h = absHour(prevDay, finiteOrNull(prev.startHour) ?? 18);
+    const h = absHour(
+      prevDay,
+      finiteOrNull(prev.startHour) ?? 18,
+      finiteOrNull(prev.startMinute) ?? 0
+    );
     if ((finiteOrNull(prev.intensityTier) ?? 0) >= 2) keyHours.push(h);
     if (prev.intensityTier === 3) tier3Hours.push(h);
     if (prev.isEccentricKbox) kboxHours.push(h);
@@ -1661,6 +1707,7 @@ export function allocateWeeklyPlan(input) {
         durationMin: dur,
         tss,
         startHour: ds.startHour,
+        startMinute: ds.startMinute,
         locked: false,
       });
       ds.remMinutes -= dur;
@@ -1773,7 +1820,7 @@ export function allocateWeeklyPlan(input) {
     for (const ds of dayState) {
       const sp = pickEnduranceSport(ds);
       if (!sp || ds.remMinutes < 45) continue;
-      const h = absHour(ds.dayIndex, ds.startHour);
+      const h = absHour(ds.dayIndex, ds.startHour, ds.startMinute);
       const { dur: durEst, tss: tssEst } = resolveKeyPlan(tpl, ds);
       if (ds.tssUsed + tssEst > dailyTssCap) continue;
       if (keyHours.some((kh) => Math.abs(h - kh) < 48)) continue;
@@ -1788,11 +1835,14 @@ export function allocateWeeklyPlan(input) {
         countFeasibleKboxSlots([...tier3Hours, h], ds, durEst) < kboxWanted
           ? 120
           : 0;
+      const deepWorkPenalty =
+        (ds.isHeavyDeepWork ? 140 : 0) + 2.5 * ds.cognitiveHours;
       const score =
         2.0 * minKeyGap -
         (ds.dayIndex === longDayIdx ? 45 : 0) -
         (ds.dayIndex === longDayIdx - 1 ? 45 : 0) -
-        0.4 * ds.cogLoad +
+        0.4 * ds.cogLoad -
+        deepWorkPenalty +
         20 * (ds.remMinutes / Math.max(1, ds.maxMinutes)) -
         kboxShortagePenalty;
       if (score > bestScore) {
@@ -1809,6 +1859,7 @@ export function allocateWeeklyPlan(input) {
         durationMin: dur,
         tss,
         startHour: ds.startHour,
+        startMinute: ds.startMinute,
         locked: false,
       });
       ds.remMinutes -= dur;
@@ -1955,6 +2006,7 @@ export function allocateWeeklyPlan(input) {
       durationMin: dur,
       tss,
       startHour: ds.startHour,
+      startMinute: ds.startMinute,
       locked: false,
     });
     ds.remMinutes -= dur;
@@ -2016,17 +2068,22 @@ export function allocateWeeklyPlan(input) {
         reason: "Préservation mTORC1 (zéro froid <4h)",
       });
     }
-    if (ds.cogLoad >= 65) {
+    if (ds.cogLoad >= 65 || (ds.cognitiveLoadSlot === "morning_grind" && ds.events.length > 0)) {
       ds.notes.push({
         archetypeId: "MENTAL_JITAI",
         mode: "cns_decomp",
-        reason: "Tampon stress cognitif élevé (NSDR / 0.1 Hz)",
+        reason:
+          ds.cognitiveLoadSlot === "morning_grind"
+            ? "Décompression NSDR post-morning_grind avant séance 17h30"
+            : "Tampon stress cognitif élevé (NSDR / 0.1 Hz)",
       });
-      ds.notes.push({
-        archetypeId: "ANKLE_THORACIC_MOBILITY",
-        mode: "EXPRESS",
-        reason: "Décompression T6-T7 post-charge bureau",
-      });
+      if (ds.cogLoad >= 65) {
+        ds.notes.push({
+          archetypeId: "ANKLE_THORACIC_MOBILITY",
+          mode: "EXPRESS",
+          reason: "Décompression T6-T7 post-charge bureau",
+        });
+      }
     }
     if (hasRun || ds.dayIndex === longDayIdx + 1) {
       ds.notes.push({
@@ -2071,6 +2128,47 @@ export function allocateWeeklyPlan(input) {
   };
 }
 
+const ARCHETYPE_SECTOR_MAP = Object.freeze({
+  ENDURANCE_SV1: "endurance",
+  LONG_RIDE_FUELING: "endurance",
+  LONG_Z1: "endurance",
+  EASY_Z1: "endurance",
+  TEMPO_SST: "tempo",
+  KEY_Z2: "tempo",
+  THRESHOLD_SV2: "threshold",
+  VO2MAX_TABATA: "vo2max",
+  KEY_Z3: "vo2max",
+  NEURO_SPRINT: "sprint",
+});
+
+function resolveMesoProgressionLevel({
+  progressionLevels,
+  archetypeId,
+  mesocycleWeekIndex = 1,
+  isDeload = false,
+}) {
+  const sector = ARCHETYPE_SECTOR_MAP[archetypeId] ?? null;
+  const rawBase =
+    (progressionLevels && typeof progressionLevels === "object"
+      ? finiteOrNull(progressionLevels[archetypeId]) ??
+        (sector ? finiteOrNull(progressionLevels[sector]) : null)
+      : null);
+  const weekIdx = Math.max(1, Math.round(finiteOrNull(mesocycleWeekIndex) ?? 1));
+  if (rawBase === null && weekIdx === 1 && !isDeload) {
+    return undefined;
+  }
+  const base = rawBase !== null ? clip(rawBase, 1.0, 10.0) : 5.0;
+  const delta =
+    isDeload || weekIdx === 4
+      ? -1.5
+      : weekIdx === 2
+        ? 0.5
+        : weekIdx >= 3
+          ? 1.0
+          : 0.0;
+  return clip(Math.round((base + delta) * 10) / 10, 1.0, 10.0);
+}
+
 /**
  * Génère le brouillon hebdomadaire complet compilé (`WORKOUT` + `NOTE`) pour une semaine ISO.
  */
@@ -2084,6 +2182,9 @@ export function generateWeeklyDraft({
   athleteFootprint = null,
   trainingBlueprint = null,
   overrideModelType = false,
+  progressionLevels = null,
+  horizonSnapshot = null,
+  mesocycleWeekIndex = 1,
   sisterAppUrls = DEFAULT_SISTER_APP_URLS,
   distributionMode = "TIZ",
   modelType = "POLARIZED",
@@ -2107,6 +2208,27 @@ export function generateWeeklyDraft({
       ? normalizeAthleteFootprint(resolvedFootprint)
       : null;
 
+  const lateRideDecayFactor = clip(
+    finiteOrNull(horizonSnapshot?.durabilityProfile?.recommendedLateRideFactor) ?? 1.0,
+    0.88,
+    1.0
+  );
+  const ventilatoryThresholds =
+    horizonSnapshot?.ventilatoryThresholds &&
+    typeof horizonSnapshot.ventilatoryThresholds === "object"
+      ? horizonSnapshot.ventilatoryThresholds
+      : null;
+  const latestThreshHist = Array.isArray(horizonSnapshot?.thresholdHistory)
+    ? horizonSnapshot.thresholdHistory[horizonSnapshot.thresholdHistory.length - 1]
+    : null;
+  const cpW =
+    finiteOrNull(athleteProfile?.cpW) ??
+    finiteOrNull(latestThreshHist?.cpW) ??
+    finiteOrNull(athleteProfile?.ftpW);
+  const wPrimeJ =
+    finiteOrNull(athleteProfile?.wPrimeJ) ??
+    finiteOrNull(latestThreshHist?.wPrimeJ);
+
   const daysInput = weekDates.map((dateISO, idx) => {
     const dayTpl = availabilityTemplate?.days?.[DAY_KEYS[idx]] ?? {};
     const rawSports = Array.isArray(dayTpl.allowedSports) && dayTpl.allowedSports.length
@@ -2123,6 +2245,8 @@ export function generateWeeklyDraft({
 
     const availMin = finiteOrNull(dayTpl.availableMinutes);
     const cogExp = finiteOrNull(dayTpl.cognitiveLoadExpected);
+    const cognitiveLoadSlot = normalizeCognitiveSlot(dayTpl.cognitiveLoadSlot);
+    const cognitiveHours = clip(finiteOrNull(dayTpl.cognitiveHours) ?? 0, 0, 14);
     const fpDayMin = resolveDayTypicalMin(normResolvedFp, idx);
     const defaultMaxMin =
       fpDayMin !== null
@@ -2140,6 +2264,8 @@ export function generateWeeklyDraft({
       allowedSports: [...new Set(allowedSports)],
       availableEquipment,
       cognitiveLoadExpected: cogExp !== null ? clip(cogExp, 0, 100) : 35,
+      cognitiveLoadSlot,
+      cognitiveHours,
       startHourDefault: idx >= 5 ? 9 : 18,
     };
   });
@@ -2391,6 +2517,13 @@ export function generateWeeklyDraft({
         }
       }
 
+      const resolvedProgLevel = resolveMesoProgressionLevel({
+        progressionLevels,
+        archetypeId: archetypeArg,
+        mesocycleWeekIndex,
+        isDeload: Boolean(currentWeekTraj?.isDeload),
+      });
+
       const compiled = buildWorkoutFromArchetype(archetypeArg, {
         sport: ev.sport,
         durationMin: ev.durationMin,
@@ -2398,6 +2531,11 @@ export function generateWeeklyDraft({
         placementMode,
         preloadKjTarget: directives?.preloadKjTarget ?? 2000,
         effortSignature: directives?.effortSignature ?? "all_round",
+        progressionLevel: resolvedProgLevel,
+        lateRideDecayFactor,
+        ventilatoryThresholds,
+        cpW,
+        wPrimeJ,
         athleteProfile,
         sisterAppUrls,
       });
@@ -2421,15 +2559,19 @@ export function generateWeeklyDraft({
         trajectoryContext,
         directives,
         transferApplied: compiled.transferApplied,
+        cognitiveLoadSlot: ds.cognitiveLoadSlot,
       });
+      const hh = String(ev.startHour ?? ds.startHour ?? 18).padStart(2, "0");
+      const mm = String(ev.startMinute ?? ds.startMinute ?? 0).padStart(2, "0");
       sessions.push({
         ...compiled,
         date: ds.dateISO,
         slot: slotSlug,
-        start_date_local: `${ds.dateISO}T${String(ev.startHour ?? 18).padStart(2, "0")}:00:00`,
+        start_date_local: `${ds.dateISO}T${hh}:${mm}:00`,
         external_id: `webplanner:${ds.dateISO}:${slotSlug}`,
         intensityTier: ev.intensityTier,
         isEccentricKbox: Boolean(ev.isEccentricKbox),
+        cognitiveLoadSlot: ds.cognitiveLoadSlot,
         evolutionNote,
         lockedManual: false,
       });
@@ -2697,6 +2839,443 @@ export function recalibrateDraftForToday({
       changedCount: changes.length,
       changedDays: [...new Set(changes.map((c) => c.date))],
       changes,
+    },
+  };
+}
+
+/**
+ * Normalise une activité réalisée (Intervals.icu ou locale) pour la boucle fermée.
+ */
+function normalizeCompletedActivity(act, idx) {
+  const date = String(act?.start_date_local ?? act?.date ?? "").slice(0, 10);
+  const rawMoving = finiteOrNull(act?.moving_time);
+  const rawDurMin = finiteOrNull(act?.durationMin);
+  const durationMin = Math.max(
+    0,
+    Math.round(
+      rawDurMin !== null
+        ? rawDurMin
+        : rawMoving !== null
+          ? rawMoving / 60
+          : 0
+    )
+  );
+  const tss = Math.max(
+    0,
+    Math.round(finiteOrNull(act?.icu_training_load) ?? finiteOrNull(act?.tss) ?? 0)
+  );
+  const rawDec =
+    finiteOrNull(act?.decoupling) ??
+    finiteOrNull(act?.decouplingPct) ??
+    finiteOrNull(act?.paHrDecoupling);
+  const decouplingPct = rawDec !== null ? Math.round(rawDec * 10) / 10 : null;
+  const hourMatch = String(act?.start_date_local ?? "").match(/T(\d{2})/);
+  const startHour = hourMatch ? clip(Number(hourMatch[1]), 0, 23) : 10;
+  const sport =
+    typeof act?.type === "string" && act.type.trim() ? act.type.trim() : "Ride";
+  const rawIf = finiteOrNull(act?.icu_intensity) ?? finiteOrNull(act?.intensityFactor);
+  const intensityFactor =
+    rawIf !== null
+      ? rawIf > 3
+        ? rawIf / 100
+        : rawIf
+      : durationMin > 0
+        ? Math.sqrt((tss / Math.max(0.25, durationMin / 60)) / 100)
+        : 0.65;
+
+  return {
+    id: act?.id ?? `act_${idx}`,
+    name: act?.name ?? sport,
+    date,
+    sport,
+    durationMin,
+    tss,
+    decouplingPct,
+    startHour,
+    intensityFactor: Math.round(intensityFactor * 100) / 100,
+  };
+}
+
+/**
+ * Évalue la boucle fermée hebdomadaire Prévu vs Réalisé et propose les deltas
+ * d'ajustement des Progression Levels par filière énergétique.
+ */
+export function evaluateWeeklyClosedLoop({
+  weeklyDraft,
+  completedActivities = [],
+  weekIso = null,
+  todayIso = null,
+  progressionLevels = {},
+} = {}) {
+  const resolvedWeekIso = weekIso ?? weeklyDraft?.weekKey;
+  const weekDates = resolveIsoWeekDates(resolvedWeekIso);
+  const weekSet = new Set(weekDates);
+
+  const rawToday = String(todayIso ?? "").slice(0, 10);
+  const today = /^\d{4}-\d{2}-\d{2}$/.test(rawToday) ? rawToday : weekDates[6];
+
+  const plannedWorkouts = (Array.isArray(weeklyDraft?.sessions) ? weeklyDraft.sessions : [])
+    .filter((s) => s && s.category !== "NOTE")
+    .map((s) => ({
+      ...s,
+      date: String(s.date ?? s.start_date_local ?? "").slice(0, 10),
+      durationMin: Math.max(0, Math.round(finiteOrNull(s.durationMin) ?? 0)),
+      tss: Math.max(0, Math.round(finiteOrNull(s.icu_training_load) ?? finiteOrNull(s.tss) ?? 0)),
+    }))
+    .filter((s) => weekSet.has(s.date));
+
+  const normalizedActs = (Array.isArray(completedActivities) ? completedActivities : [])
+    .map((a, idx) => normalizeCompletedActivity(a, idx))
+    .filter((a) => weekSet.has(a.date) && (a.durationMin > 0 || a.tss > 0));
+
+  const usedActIds = new Set();
+  const items = [];
+  const sectorDeltas = {
+    endurance: 0,
+    tempo: 0,
+    threshold: 0,
+    vo2max: 0,
+    sprint: 0,
+  };
+  let highDecouplingDetected = false;
+
+  for (const pw of plannedWorkouts) {
+    const candidates = normalizedActs
+      .filter((a) => !usedActIds.has(a.id) && a.date === pw.date)
+      .sort((a, b) => {
+        const aSame = a.sport === pw.type ? 1 : 0;
+        const bSame = b.sport === pw.type ? 1 : 0;
+        return bSame - aSame || b.durationMin - a.durationMin;
+      });
+    const matched = candidates[0] ?? null;
+    const sector = ARCHETYPE_SECTOR_MAP[pw.archetypeId] ?? "endurance";
+
+    if (matched) {
+      usedActIds.add(matched.id);
+      const durRatio = matched.durationMin / Math.max(1, pw.durationMin);
+      const tssRatio = pw.tss > 0 ? matched.tss / pw.tss : durRatio;
+      const isCompliant =
+        durRatio >= 0.80 && durRatio <= 1.25 && tssRatio >= 0.75 && tssRatio <= 1.30;
+      const status = isCompliant ? "COMPLETED_COMPLIANT" : "COMPLETED_MODIFIED";
+      const highDec = matched.decouplingPct !== null && matched.decouplingPct > 6.0;
+      if (highDec) highDecouplingDetected = true;
+
+      let delta = 0;
+      if (highDec) {
+        delta = matched.decouplingPct > 10.0 ? -0.2 : 0;
+      } else if (status === "COMPLETED_COMPLIANT") {
+        delta = sector === "endurance" ? 0.3 : 0.4;
+      } else if (durRatio < 0.65) {
+        delta = -0.4;
+      } else {
+        delta = 0.2;
+      }
+      sectorDeltas[sector] = Math.round((sectorDeltas[sector] + delta) * 10) / 10;
+
+      items.push({
+        date: pw.date,
+        status,
+        plannedId: pw.external_id ?? pw.id ?? null,
+        plannedName: pw.name,
+        archetypeId: pw.archetypeId ?? null,
+        sector,
+        plannedDurationMin: pw.durationMin,
+        plannedTss: pw.tss,
+        activityId: matched.id,
+        activityName: matched.name,
+        actualDurationMin: matched.durationMin,
+        actualTss: matched.tss,
+        decouplingPct: matched.decouplingPct,
+        levelDelta: delta,
+      });
+    } else if (pw.date < today) {
+      sectorDeltas[sector] = Math.round((sectorDeltas[sector] - 0.4) * 10) / 10;
+      items.push({
+        date: pw.date,
+        status: "MISSED",
+        plannedId: pw.external_id ?? pw.id ?? null,
+        plannedName: pw.name,
+        archetypeId: pw.archetypeId ?? null,
+        sector,
+        plannedDurationMin: pw.durationMin,
+        plannedTss: pw.tss,
+        activityId: null,
+        actualDurationMin: 0,
+        actualTss: 0,
+        decouplingPct: null,
+        levelDelta: -0.4,
+      });
+    } else {
+      items.push({
+        date: pw.date,
+        status: "UPCOMING",
+        plannedId: pw.external_id ?? pw.id ?? null,
+        plannedName: pw.name,
+        archetypeId: pw.archetypeId ?? null,
+        sector,
+        plannedDurationMin: pw.durationMin,
+        plannedTss: pw.tss,
+        activityId: null,
+        actualDurationMin: 0,
+        actualTss: 0,
+        decouplingPct: null,
+        levelDelta: 0,
+      });
+    }
+  }
+
+  for (const act of normalizedActs) {
+    if (usedActIds.has(act.id)) continue;
+    if (act.decouplingPct !== null && act.decouplingPct > 6.0) {
+      highDecouplingDetected = true;
+    }
+    items.push({
+      date: act.date,
+      status: "UNPLANNED_EXTRA",
+      plannedId: null,
+      plannedName: null,
+      archetypeId: null,
+      sector: act.intensityFactor >= 0.88 ? "vo2max" : act.intensityFactor >= 0.78 ? "threshold" : "endurance",
+      plannedDurationMin: 0,
+      plannedTss: 0,
+      activityId: act.id,
+      activityName: act.name,
+      actualDurationMin: act.durationMin,
+      actualTss: act.tss,
+      decouplingPct: act.decouplingPct,
+      levelDelta: 0,
+    });
+  }
+
+  items.sort((a, b) => a.date.localeCompare(b.date));
+
+  const plannedToDateItems = plannedWorkouts.filter(
+    (pw) => pw.date < today || items.some((it) => it.date === pw.date && it.activityId && it.date <= today)
+  );
+  const actualToDateActs = normalizedActs.filter((a) => a.date <= today);
+
+  const plannedTssToDate = plannedToDateItems.reduce((s, p) => s + p.tss, 0);
+  const actualTssToDate = actualToDateActs.reduce((s, a) => s + a.tss, 0);
+  const plannedMinToDate = plannedToDateItems.reduce((s, p) => s + p.durationMin, 0);
+  const actualMinToDate = actualToDateActs.reduce((s, a) => s + a.durationMin, 0);
+
+  const suggestedLevelDeltas = {};
+  const updatedProgressionLevels = {};
+  for (const sec of ["endurance", "tempo", "threshold", "vo2max", "sprint"]) {
+    const d = clip(Math.round(sectorDeltas[sec] * 10) / 10, -0.8, 0.8);
+    suggestedLevelDeltas[sec] = d;
+    const base = finiteOrNull(progressionLevels?.[sec]) ?? 5.0;
+    updatedProgressionLevels[sec] = clip(Math.round((base + d) * 10) / 10, 1.0, 10.0);
+  }
+
+  return {
+    weekKey: resolvedWeekIso,
+    today,
+    items,
+    plannedTssToDate,
+    actualTssToDate,
+    tssVariance: actualTssToDate - plannedTssToDate,
+    plannedHoursToDate: Math.round((plannedMinToDate / 60) * 10) / 10,
+    actualHoursToDate: Math.round((actualMinToDate / 60) * 10) / 10,
+    highDecouplingDetected,
+    suggestedLevelDeltas,
+    updatedProgressionLevels,
+  };
+}
+
+/**
+ * Ré-optimise dynamiquement la fin de semaine (`todayIso..Dim`) en fonction du réalisé :
+ * - Figer le passé (< todayIso) et todayIso si une activité a déjà été enregistrée.
+ * - Déduire le réalisé du budget hebdo sans jamais empiler punitivement un rattrapage
+ *   (garde-fou `dailyTssCap` + espacement >= 48h depuis la dernière grosse séance réelle).
+ */
+export function reoptimizeRemainingWeek({
+  weeklyDraft,
+  completedActivities = [],
+  todayIso,
+  trajectoryContext = null,
+  availabilityTemplate = null,
+  readinessResult = null,
+  trainingBlueprint = null,
+  existingRemoteEvents = [],
+  athleteProfile = {},
+  athleteFootprint = null,
+  sisterAppUrls = DEFAULT_SISTER_APP_URLS,
+  progressionLevels = {},
+  horizonSnapshot = null,
+} = {}) {
+  if (!weeklyDraft || !weeklyDraft.weekKey || !Array.isArray(weeklyDraft.sessions)) {
+    throw new Error("Brouillon hebdomadaire invalide pour ré-optimisation.");
+  }
+
+  const weekIso = weeklyDraft.weekKey;
+  const weekDates = resolveIsoWeekDates(weekIso);
+  const rawToday = String(todayIso ?? "").slice(0, 10);
+  const today = /^\d{4}-\d{2}-\d{2}$/.test(rawToday) ? rawToday : weekDates[0];
+
+  const closedLoop = evaluateWeeklyClosedLoop({
+    weeklyDraft,
+    completedActivities,
+    weekIso,
+    todayIso: today,
+    progressionLevels,
+  });
+
+  const normalizedActs = (Array.isArray(completedActivities) ? completedActivities : [])
+    .map((a, idx) => normalizeCompletedActivity(a, idx))
+    .filter((a) => weekDates.includes(a.date) && (a.durationMin > 0 || a.tss > 0));
+
+  const todayHasActivity = normalizedActs.some((a) => a.date === today);
+  const frozenDates = new Set(
+    weekDates.filter((d) => d < today || (d === today && todayHasActivity))
+  );
+
+  const frozenSessions = weeklyDraft.sessions.filter((s) => {
+    const sDate = String(s.date ?? s.start_date_local ?? "").slice(0, 10);
+    return frozenDates.has(sDate);
+  });
+
+  const frozenActs = normalizedActs.filter((a) => frozenDates.has(a.date));
+  const actualTssDone = frozenActs.reduce((sum, a) => sum + a.tss, 0);
+  const actualMinutesDone = frozenActs.reduce((sum, a) => sum + a.durationMin, 0);
+
+  const volMult = clip(finiteOrNull(readinessResult?.volumeMultiplier) ?? 1.0, 0, 1.5);
+  const baseWeeklyTss =
+    finiteOrNull(trajectoryContext?.currentWeek?.tssTarget) ??
+    finiteOrNull(weeklyDraft.summary?.baselineComparison?.baselineTss) ??
+    finiteOrNull(weeklyDraft.summary?.totalTss) ??
+    420;
+  const baseWeeklyMin =
+    finiteOrNull(trajectoryContext?.currentWeek?.durationMinTarget) ??
+    finiteOrNull(weeklyDraft.summary?.totalMinutes) ??
+    500;
+
+  const remainingDaysList = weekDates.filter((d) => !frozenDates.has(d));
+  const safeCtl0 = Math.max(0, finiteOrNull(trajectoryContext?.currentCtl) ?? 50);
+
+  // Construire une disponibilité où les jours figés ont 0 min disponibles
+  const remAvailability = {
+    ...(availabilityTemplate ?? {}),
+    days: {},
+  };
+  let remainingMaxMinutesSum = 0;
+  let openRemainingDaysCount = 0;
+  for (let idx = 0; idx < 7; idx++) {
+    const dk = DAY_KEYS[idx];
+    const dIso = weekDates[idx];
+    const origDay = availabilityTemplate?.days?.[dk] ?? {};
+    if (frozenDates.has(dIso)) {
+      remAvailability.days[dk] = {
+        ...origDay,
+        availableMinutes: 0,
+      };
+    } else {
+      const availMin = finiteOrNull(origDay.availableMinutes) ?? (idx >= 5 ? 180 : 90);
+      if (availMin >= 30) openRemainingDaysCount += 1;
+      remainingMaxMinutesSum += availMin;
+      remAvailability.days[dk] = {
+        ...origDay,
+        availableMinutes: availMin,
+      };
+    }
+  }
+
+  // Plafond physiologique anti-rattrapage punitif sur les jours restants
+  const maxSafeTssPerRemainingDay = Math.max(95, Math.round(safeCtl0 * 1.45));
+  const maxSafeRemainingTss = openRemainingDaysCount * maxSafeTssPerRemainingDay;
+  const rawRemainingTss = Math.max(0, Math.round(baseWeeklyTss * volMult) - actualTssDone);
+  const remainingTargetTss = Math.min(rawRemainingTss, maxSafeRemainingTss);
+  const rawRemainingMin = Math.max(0, Math.round(baseWeeklyMin * volMult) - actualMinutesDone);
+  const remainingTargetMin = Math.min(rawRemainingMin, remainingMaxMinutesSum);
+
+  // Convertir les grosses séances réalisées dans le passé en recentEvents pour espacement >= 48h
+  const recentRealEvents = frozenActs.map((a) => {
+    const dayIdx = weekDates.indexOf(a.date);
+    const isHeavy = a.durationMin >= 150 || a.tss >= 140 || a.intensityFactor >= 0.82;
+    const isTier3 = a.intensityFactor >= 0.88 || a.tss >= 190;
+    return {
+      dayIndex: dayIdx,
+      startHour: a.startHour,
+      intensityTier: isTier3 ? 3 : isHeavy ? 2 : 1,
+      isEccentricKbox: a.sport === "WeightTraining",
+    };
+  });
+
+  const remTrajectoryContext = {
+    ...(trajectoryContext ?? {}),
+    currentCtl: safeCtl0,
+    currentWeek: {
+      ...(trajectoryContext?.currentWeek ?? {}),
+      tssTarget: Math.max(40, remainingTargetTss),
+      durationMinTarget: Math.max(45, remainingTargetMin),
+    },
+  };
+
+  const regenDraft =
+    remainingDaysList.length > 0 && remainingTargetTss > 20 && remainingTargetMin >= 30
+      ? generateWeeklyDraft({
+          weekIso,
+          trajectoryContext: remTrajectoryContext,
+          availabilityTemplate: remAvailability,
+          readinessResult,
+          existingRemoteEvents: (Array.isArray(existingRemoteEvents) ? existingRemoteEvents : []).filter((ev) => {
+            const d = String(ev?.start_date_local ?? "").slice(0, 10);
+            return !frozenDates.has(d);
+          }),
+          athleteProfile,
+          athleteFootprint,
+          trainingBlueprint,
+          progressionLevels: closedLoop.updatedProgressionLevels,
+          horizonSnapshot,
+          sisterAppUrls,
+          modelType: weeklyDraft.modelType ?? "POLARIZED",
+          distributionMode: weeklyDraft.distributionMode ?? "TIZ",
+          priorContext: {
+            recentEvents: recentRealEvents,
+          },
+        })
+      : { sessions: [], summary: { totalTss: 0, totalMinutes: 0 } };
+
+  const newRemainingSessions = regenDraft.sessions.filter((s) => {
+    const sDate = String(s.date ?? s.start_date_local ?? "").slice(0, 10);
+    return !frozenDates.has(sDate);
+  });
+
+  const mergedSessions = [...frozenSessions, ...newRemainingSessions].sort((a, b) =>
+    String(a.date ?? "").localeCompare(String(b.date ?? ""))
+  );
+
+  const remainingPlannedTss = newRemainingSessions
+    .filter((s) => s.category !== "NOTE")
+    .reduce((sum, s) => sum + (finiteOrNull(s.icu_training_load) ?? 0), 0);
+  const remainingPlannedMin = newRemainingSessions
+    .filter((s) => s.category !== "NOTE")
+    .reduce((sum, s) => sum + (finiteOrNull(s.durationMin) ?? 0), 0);
+
+  return {
+    updatedDraft: {
+      ...weeklyDraft,
+      status: "reoptimized",
+      sessions: mergedSessions,
+      summary: {
+        ...(weeklyDraft.summary ?? {}),
+        totalTss: actualTssDone + remainingPlannedTss,
+        totalMinutes: actualMinutesDone + remainingPlannedMin,
+        closedLoop,
+      },
+    },
+    replanSummary: {
+      today,
+      frozenDates: [...frozenDates],
+      remainingDates: remainingDaysList,
+      actualTssDone,
+      actualMinutesDone,
+      remainingTargetTss,
+      remainingTargetMin,
+      remainingPlannedTss,
+      remainingPlannedMin,
+      newSessionsCount: newRemainingSessions.length,
+      closedLoop,
     },
   };
 }

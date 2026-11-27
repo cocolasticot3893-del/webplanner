@@ -327,7 +327,7 @@ describe("storage.js v3 — training_blueprints versionnés & sauvegarde complè
   });
 
   it("gère le versioning v1 -> v2, édition sur place, réactivation v1 et export/import sécurisé", async () => {
-    assert.equal(DB_VERSION, 3);
+    assert.equal(DB_VERSION, 4);
     assert.ok(STORE_NAMES.includes("training_blueprints"));
 
     const storage = createPlannerStorage({

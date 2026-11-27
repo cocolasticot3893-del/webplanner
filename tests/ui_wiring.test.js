@@ -64,6 +64,7 @@ describe("WebPlanner PWA — câblage ESM, Service Worker et sécurité DOM/CSP"
       "./styles.css",
       "./app.js",
       "./goalDiagnostic.js",
+      "./nutritionEngine.js",
       "./plannerEngine.js",
       "./workoutBuilder.js",
       "./geminiCoach.js",
@@ -99,14 +100,18 @@ describe("WebPlanner PWA — câblage ESM, Service Worker et sécurité DOM/CSP"
     assert.equal(manifest.theme_color, "#0C0B0A");
   });
 
-  it("respecte DESIGN.md (PHYSIO_HUD), .design-profile.yaml, sw.js v3 et les IDs Lot C / Lot 3", () => {
+  it("respecte DESIGN.md (PHYSIO_HUD), .design-profile.yaml, sw.js v4, 11 archétypes et les IDs Chantier 4", async () => {
     const yaml = readFileSync(join(ROOT_DIR, ".design-profile.yaml"), "utf8");
     assert.ok(yaml.includes('app_archetype: "PHYSIO_HUD"'));
     assert.ok(yaml.includes('accent_override: "#FB7185"'));
     assert.ok(yaml.includes('app_monogram: "WP"'));
 
     const sw = readFileSync(join(ROOT_DIR, "sw.js"), "utf8");
-    assert.ok(sw.includes('const CACHE_NAME = "webplanner-v3"'));
+    assert.ok(sw.includes('const CACHE_NAME = "webplanner-v4.1"'));
+
+    const { ARCHETYPE_IDS } = await import("../workoutBuilder.js");
+    assert.equal(ARCHETYPE_IDS.length, 11);
+    assert.ok(ARCHETYPE_IDS.includes("HEAT_ACCLIMATION_CORE"));
 
     const css = readFileSync(join(ROOT_DIR, "styles.css"), "utf8");
     assert.ok(css.includes("#0C0B0A"));
@@ -120,10 +125,18 @@ describe("WebPlanner PWA — câblage ESM, Service Worker et sécurité DOM/CSP"
       "empty-state-panel",
       "preview-demo-btn",
       "demo-preview-bar",
+      "today-nutrition-panel",
       "week-blueprint-banner",
       "week-baseline-comparison",
+      "progression-levels-strip",
+      "infer-levels-btn",
+      "closed-loop-panel",
+      "apply-closed-loop-levels-btn",
+      "reoptimize-week-btn",
+      "weekly-nutrition-panel",
       "calibrate-avail-btn",
       "capacity-diagnosis-panel",
+      "durability-ventilatory-strip",
       "diagnostic-wizard-panel",
       "blueprint-seed-input",
       "start-questionnaire-btn",
@@ -138,8 +151,11 @@ describe("WebPlanner PWA — câblage ESM, Service Worker et sécurité DOM/CSP"
       "vault-llm-autofallback",
       "detect-gemini-models-btn",
       "force-backfill-btn",
+      "push-cloud-state-btn",
+      "pull-cloud-state-btn",
+      "cloud-sync-status-text",
     ]) {
-      assert.ok(html.includes(`id="${id}"`), `ID Lot C/3 manquant dans index.html : ${id}`);
+      assert.ok(html.includes(`id="${id}"`), `ID Lot C/3/4 manquant dans index.html : ${id}`);
     }
   });
 });
