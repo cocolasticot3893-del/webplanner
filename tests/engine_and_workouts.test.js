@@ -647,3 +647,280 @@ describe("Lot B — Profil 25h/semaine, Ancrage Empreinte Réelle et Longues Sé
     assert.ok(typeof bc.objectiveSummary === "string" && bc.objectiveSummary.length > 10);
   });
 });
+
+describe("Transfert Profond Blueprint -> Moteur & Workouts", () => {
+  const sampleProfile = { ftpW: 360, sv1W: 260, sv2W: 345 };
+  const sampleFootprint = {
+    weeklyHoursAvg: 22,
+    weeklyMinutesAvg: 1320,
+    weeklyTssAvg: 1020,
+    typicalLongSessionMin: 260,
+    typicalMidweekSessionMin: 165,
+    byDayOfWeek: {
+      mon: { typicalDurationMin: 150 },
+      tue: { typicalDurationMin: 165 },
+      wed: { typicalDurationMin: 180 },
+      thu: { typicalDurationMin: 165 },
+      fri: { typicalDurationMin: 120 },
+      sat: { typicalDurationMin: 270 },
+      sun: { typicalDurationMin: 240 },
+    },
+  };
+
+  it("workoutBuilder.js applique placementMode fatigued_kj (pré-charge kJ avant Main set) et les 3 effortSignature", () => {
+    // 1. steady_tte + fatigued_kj sur THRESHOLD_SV2 (180 min)
+    const threshFatigued = buildWorkoutFromArchetype("THRESHOLD_SV2", {
+      durationMin: 180,
+      placementMode: "fatigued_kj",
+      preloadKjTarget: 1900,
+      effortSignature: "steady_tte",
+      athleteProfile: sampleProfile,
+    });
+    assert.equal(threshFatigued.transferApplied.placementMode, "fatigued_kj");
+    assert.equal(threshFatigued.transferApplied.effortSignature, "steady_tte");
+    assert.ok(threshFatigued.transferApplied.preloadKjEstimated >= 1400);
+    assert.ok(threshFatigued.name.includes("Seuil TTE 2x20m"));
+    assert.ok(threshFatigued.name.includes("Durabilité post-"));
+    const idxPre = threshFatigued.description.indexOf("Pre-charge aerobie SV1");
+    const idxMain = threshFatigued.description.indexOf("Main set 2x");
+    const idxCool = threshFatigued.description.indexOf("Cooldown\n- Retour au calme 12m");
+    assert.ok(idxPre > 0 && idxMain > idxPre && idxCool > idxMain, "Le Main set doit être placé sous fatigue avant un Cooldown court 12m");
+
+    // 2. climbing_torque sur TEMPO_SST (150 min)
+    const tempoTorque = buildWorkoutFromArchetype("TEMPO_SST", {
+      durationMin: 150,
+      placementMode: "fresh",
+      effortSignature: "climbing_torque",
+      athleteProfile: sampleProfile,
+    });
+    assert.equal(tempoTorque.transferApplied.placementMode, "fresh");
+    assert.equal(tempoTorque.transferApplied.effortSignature, "climbing_torque");
+    assert.ok(tempoTorque.description.includes("65rpm"));
+
+    // 3. stochastic_surges sur THRESHOLD_SV2 et VO2MAX_TABATA
+    const overUnder = buildWorkoutFromArchetype("THRESHOLD_SV2", {
+      durationMin: 150,
+      placementMode: "fatigued_kj",
+      effortSignature: "stochastic_surges",
+      athleteProfile: sampleProfile,
+    });
+    assert.ok(overUnder.description.includes("3m 94%"));
+    assert.ok(overUnder.description.includes("1m 108%"));
+
+    const laursen = buildWorkoutFromArchetype("VO2MAX_TABATA", {
+      durationMin: 150,
+      placementMode: "fatigued_kj",
+      effortSignature: "stochastic_surges",
+      athleteProfile: sampleProfile,
+    });
+    assert.ok(laursen.description.includes("Main set 12x"));
+    assert.ok(laursen.description.includes("30s 122%"));
+    assert.ok(laursen.description.includes("15s 55%"));
+    assert.equal(laursen.transferApplied.placementMode, "fatigued_kj");
+
+    // 4. fatigued_kj sur NEURO_SPRINT et LONG_RIDE_FUELING
+    const sprintFatigued = buildWorkoutFromArchetype("NEURO_SPRINT", {
+      durationMin: 150,
+      placementMode: "fatigued_kj",
+      effortSignature: "climbing_torque",
+      athleteProfile: sampleProfile,
+    });
+    assert.equal(sprintFatigued.transferApplied.placementMode, "fatigued_kj");
+    assert.ok(sprintFatigued.durationMin >= 145);
+    assert.ok(sprintFatigued.description.includes("Pre-charge aerobie SV1"));
+
+    const longFatigued = buildWorkoutFromArchetype("LONG_RIDE_FUELING", {
+      durationMin: 240,
+      placementMode: "fatigued_kj",
+      effortSignature: "steady_tte",
+      athleteProfile: sampleProfile,
+    });
+    assert.equal(longFatigued.transferApplied.placementMode, "fatigued_kj");
+    assert.ok(longFatigued.description.includes("Fin de sortie Tempo TTE continu"));
+    assert.ok(longFatigued.transferApplied.preloadKjEstimated >= 2000);
+  });
+
+  it("computeHorizonTrajectory applique periodizationRhythm (2:1 et block_issurin) et volumeDirective", () => {
+    // 1. 2:1 + consolidate
+    const traj21 = computeHorizonTrajectory({
+      currentCtl: 90,
+      currentAtl: 88,
+      nowIso: "2026-11-26T08:00:00Z",
+      athleteProfile: { age: 30, ftpW: 360 },
+      athleteFootprint: sampleFootprint,
+      trainingBlueprint: {
+        engineDirectives: {
+          stimulusPlacement: "mixed",
+          preloadKjTarget: 1850,
+          effortSignature: "steady_tte",
+          primaryLimiter: "sv2_tte",
+          periodizationRhythm: "2:1",
+          intensityModel: "PYRAMIDAL",
+          volumeDirective: {
+            strategy: "consolidate",
+            baselineHours: 22,
+            targetWeeklyHours: 20,
+            maxWeeklyRampPct: 6,
+          },
+          holisticQuotas: {
+            kboxPerWeek: 1,
+            mobilityPerWeek: 3,
+            breathRecoveryPerWeek: 3,
+            mentalPerWeek: 2,
+          },
+        },
+      },
+    });
+    assert.equal(traj21.cyclePattern, "2:1");
+    assert.equal(traj21.weeks[2].isDeload, true);
+    assert.ok(traj21.activeDirectives && traj21.activeDirectives.periodizationRhythm === "2:1");
+    assert.ok(traj21.evolutionDelta.targetHours < 22, "consolidate doit alléger légèrement le volume");
+
+    // 2. block_issurin + build
+    const trajIssurin = computeHorizonTrajectory({
+      currentCtl: 90,
+      currentAtl: 88,
+      nowIso: "2026-11-26T08:00:00Z",
+      athleteProfile: { age: 30, ftpW: 360 },
+      athleteFootprint: sampleFootprint,
+      trainingBlueprint: {
+        engineDirectives: {
+          stimulusPlacement: "fatigued_kj",
+          preloadKjTarget: 2200,
+          effortSignature: "stochastic_surges",
+          primaryLimiter: "durability_kj",
+          periodizationRhythm: "block_issurin",
+          intensityModel: "POLARIZED",
+          volumeDirective: {
+            strategy: "build",
+            baselineHours: 22,
+            targetWeeklyHours: 26,
+            maxWeeklyRampPct: 8,
+          },
+          holisticQuotas: {
+            kboxPerWeek: 2,
+            mobilityPerWeek: 4,
+            breathRecoveryPerWeek: 4,
+            mentalPerWeek: 2,
+          },
+        },
+      },
+    });
+    assert.equal(trajIssurin.cyclePattern, "block_issurin");
+    assert.equal(trajIssurin.weeks[0].issurinBlock, "Accumulation");
+    assert.equal(trajIssurin.weeks[1].issurinBlock, "Transmutation");
+    assert.equal(trajIssurin.weeks[2].issurinBlock, "Réalisation");
+    assert.ok(trajIssurin.weeks[2].durationMinTarget < trajIssurin.weeks[0].durationMinTarget);
+  });
+
+  it("generateWeeklyDraft transfère mixed/fatigued_kj, primaryLimiter, intensityModel et holisticQuotas dans blueprintTransfer", () => {
+    const blueprint = {
+      engineDirectives: {
+        stimulusPlacement: "mixed",
+        preloadKjTarget: 1950,
+        effortSignature: "steady_tte",
+        primaryLimiter: "sv2_tte",
+        periodizationRhythm: "3:1",
+        intensityModel: "PYRAMIDAL",
+        volumeDirective: {
+          strategy: "maintain",
+          baselineHours: 22,
+          targetWeeklyHours: 22,
+          maxWeeklyRampPct: 5,
+        },
+        holisticQuotas: {
+          kboxPerWeek: 1,
+          mobilityPerWeek: 3,
+          breathRecoveryPerWeek: 3,
+          mentalPerWeek: 2,
+        },
+      },
+    };
+
+    const traj = computeHorizonTrajectory({
+      currentCtl: 90,
+      currentAtl: 88,
+      nowIso: "2026-11-26T08:00:00Z",
+      athleteProfile: { age: 30, ...sampleProfile },
+      athleteFootprint: sampleFootprint,
+      trainingBlueprint: blueprint,
+    });
+
+    const avail = {
+      id: "tpl_bp",
+      days: {
+        mon: { availableMinutes: 180, allowedSports: ["Ride", "WeightTraining"], equipment: { ht: true, kbox: true, outdoor: true } },
+        tue: { availableMinutes: 180, allowedSports: ["Ride"], equipment: { ht: true, kbox: false, outdoor: true } },
+        wed: { availableMinutes: 210, allowedSports: ["Ride", "WeightTraining"], equipment: { ht: true, kbox: true, outdoor: true } },
+        thu: { availableMinutes: 180, allowedSports: ["Ride"], equipment: { ht: true, kbox: false, outdoor: true } },
+        fri: { availableMinutes: 150, allowedSports: ["Ride"], equipment: { ht: true, kbox: false, outdoor: true } },
+        sat: { availableMinutes: 300, allowedSports: ["Ride"], equipment: { ht: true, kbox: false, outdoor: true } },
+        sun: { availableMinutes: 270, allowedSports: ["Ride"], equipment: { ht: true, kbox: false, outdoor: true } },
+      },
+    };
+
+    const draft = generateWeeklyDraft({
+      weekIso: "2026-W49",
+      trajectoryContext: traj,
+      availabilityTemplate: avail,
+      readinessResult: {
+        tier: "GREEN_NOMINAL",
+        effectiveDecision: "GREEN_NOMINAL",
+        volumeMultiplier: 1.0,
+        maxAllowedIntensityTier: 3,
+        gates: {},
+      },
+      athleteProfile: sampleProfile,
+      athleteFootprint: sampleFootprint,
+      trainingBlueprint: blueprint,
+    });
+
+    // intensityModel forcé par blueprint (PYRAMIDAL)
+    assert.equal(draft.modelType, "PYRAMIDAL");
+
+    // primaryLimiter sv2_tte + steady_tte -> présence de THRESHOLD_SV2 en Seuil TTE
+    const keySessions = draft.sessions.filter(
+      (s) => s.category === "WORKOUT" && (s.intensityTier ?? 0) >= 2
+    );
+    assert.ok(keySessions.length >= 2);
+    assert.ok(keySessions.some((s) => s.archetypeId === "THRESHOLD_SV2"));
+
+    // stimulusPlacement === "mixed" -> au moins 1 séance clé fatigued_kj ET 1 séance clé fresh
+    const fatiguedKeys = keySessions.filter(
+      (s) => s.transferApplied?.placementMode === "fatigued_kj"
+    );
+    const freshKeys = keySessions.filter(
+      (s) => s.transferApplied?.placementMode === "fresh"
+    );
+    assert.ok(fatiguedKeys.length >= 1, "mixed doit placer au moins 1 séance clé en fatigued_kj");
+    assert.ok(freshKeys.length >= 1, "mixed doit garder au moins 1 séance clé en fresh");
+
+    // holisticQuotas respectés
+    const bt = draft.summary.blueprintTransfer;
+    assert.ok(bt && bt.active === true);
+    assert.equal(bt.intensityModel, "PYRAMIDAL");
+    assert.equal(bt.holisticQuotasPlaced.kboxPerWeek, 1);
+    assert.ok(bt.holisticQuotasPlaced.mobilityPerWeek >= 3);
+    assert.ok(bt.holisticQuotasPlaced.breathRecoveryPerWeek >= 3);
+    assert.ok(bt.holisticQuotasPlaced.mentalPerWeek >= 2);
+
+    // evolutionNote enrichie par le Cadre
+    assert.ok(
+      keySessions.some((s) => s.evolutionNote.includes("Cadre :")),
+      "evolutionNote doit refléter le Cadre d'Entraînement"
+    );
+
+    // overrideModelType: true respecte le modèle passé explicitement
+    const overridden = generateWeeklyDraft({
+      weekIso: "2026-W49",
+      trajectoryContext: traj,
+      availabilityTemplate: avail,
+      modelType: "POLARIZED",
+      overrideModelType: true,
+      athleteProfile: sampleProfile,
+      athleteFootprint: sampleFootprint,
+      trainingBlueprint: blueprint,
+    });
+    assert.equal(overridden.modelType, "POLARIZED");
+  });
+});

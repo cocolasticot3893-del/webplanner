@@ -6,7 +6,7 @@
  */
 
 export const DB_NAME = "webplanner_db_v1";
-export const DB_VERSION = 2;
+export const DB_VERSION = 3;
 export const FALLBACK_STORAGE_KEY = "WEBPLANNER_DB_FALLBACK_V1";
 export const BACKUP_SCHEMA = "webplanner_backup_v1";
 export const MAX_IMPORT_JSON_BYTES = 2 * 1024 * 1024;
@@ -20,6 +20,7 @@ export const STORE_CONFIGS = Object.freeze({
   intervals_activities: { keyPath: "id" },
   intervals_wellness: { keyPath: "id" },
   intervals_sync_meta: { keyPath: "key" },
+  training_blueprints: { keyPath: "id" },
 });
 
 export const STORE_NAMES = Object.freeze(Object.keys(STORE_CONFIGS));
@@ -28,6 +29,7 @@ export const GOAL_HORIZONS = new Set(["short", "medium", "long"]);
 export const GOAL_CATEGORIES = new Set(["event", "physio", "volume", "health"]);
 export const GOAL_PRIORITIES = new Set(["A", "B", "C"]);
 export const GOAL_STATUSES = new Set(["active", "completed", "archived"]);
+export const BLUEPRINT_STATUSES = new Set(["active", "superseded", "archived"]);
 
 export const MESOCYCLE_MODELS = new Set([
   "polarized",
@@ -625,6 +627,85 @@ function normalizeSnapshotRecord(rawSnapshot, nowIso) {
 }
 
 /**
+ * Normalise un cadre d'entraînement versionné (`training_blueprints`).
+ * @param {Record<string, unknown>} rawBlueprint
+ * @param {string} nowIso
+ * @param {() => string} idGenerator
+ * @param {Record<string, unknown> | null} [existing=null]
+ * @param {{ createNewVersion?: boolean, nextVersionNumber?: number }} [options={}]
+ */
+function normalizeTrainingBlueprintRecord(
+  rawBlueprint,
+  nowIso,
+  idGenerator,
+  existing = null,
+  { createNewVersion = true, nextVersionNumber = 1 } = {}
+) {
+  const clean = sanitizePlainValue(rawBlueprint);
+  if (!clean || typeof clean !== "object" || Array.isArray(clean)) {
+    throw new Error("Le cadre d'entraînement (blueprint) doit être un objet.");
+  }
+
+  let id;
+  if (createNewVersion) {
+    const requestedId =
+      typeof clean.id === "string" && clean.id.trim() ? clean.id.trim() : "";
+    id =
+      requestedId && !existing
+        ? assertSafeKey(requestedId, "L'identifiant de blueprint (`id`)")
+        : assertSafeKey(
+            `bp_${idGenerator()}`,
+            "L'identifiant de blueprint (`id`)"
+          );
+  } else {
+    id =
+      clean.id !== undefined && clean.id !== ""
+        ? assertSafeKey(clean.id, "L'identifiant de blueprint (`id`)")
+        : existing?.id ?? `bp_${idGenerator()}`;
+  }
+
+  const versionNumber = createNewVersion
+    ? Math.max(1, Math.round(Number(nextVersionNumber) || 1))
+    : Math.max(
+        1,
+        Math.round(Number(clean.versionNumber ?? existing?.versionNumber ?? 1) || 1)
+      );
+
+  const requestedStatus = createNewVersion
+    ? "active"
+    : clean.status !== undefined
+      ? String(clean.status).trim()
+      : existing?.status ?? "active";
+  if (!BLUEPRINT_STATUSES.has(requestedStatus)) {
+    throw new Error(`Statut de blueprint invalide : "${requestedStatus}".`);
+  }
+
+  const createdAt = createNewVersion
+    ? nowIso
+    : typeof existing?.createdAt === "string"
+      ? existing.createdAt
+      : typeof clean.createdAt === "string" && clean.createdAt.trim()
+        ? clean.createdAt.trim()
+        : nowIso;
+
+  return {
+    ...existing,
+    ...clean,
+    id,
+    versionNumber,
+    status: requestedStatus,
+    previousVersionId: createNewVersion
+      ? existing?.id ??
+        (typeof clean.previousVersionId === "string" && clean.previousVersionId.trim()
+          ? clean.previousVersionId.trim()
+          : null)
+      : clean.previousVersionId ?? existing?.previousVersionId ?? null,
+    createdAt,
+    updatedAt: nowIso,
+  };
+}
+
+/**
  * Trie les objectifs par échéance croissante (sans date en fin), puis priorité A/B/C.
  * @param {Array<Record<string, any>>} goals
  */
@@ -1206,6 +1287,7 @@ export function createPlannerStorage({
   const activitiesStore = storeOps("intervals_activities");
   const wellnessStore = storeOps("intervals_wellness");
   const syncMetaStore = storeOps("intervals_sync_meta");
+  const blueprintsStore = storeOps("training_blueprints");
 
   // --- GOALS ---
   async function saveGoal(goalInput) {
@@ -1467,6 +1549,118 @@ export function createPlannerStorage({
     });
   }
 
+  // --- TRAINING BLUEPRINTS (CADRES VERSIONNÉS) ---
+  async function listTrainingBlueprints() {
+    const all = await blueprintsStore.getAll();
+    return [...all].sort((a, b) => {
+      const va = Number(a?.versionNumber) || 0;
+      const vb = Number(b?.versionNumber) || 0;
+      if (vb !== va) return vb - va;
+      const ua = Date.parse(a?.updatedAt ?? "") || 0;
+      const ub = Date.parse(b?.updatedAt ?? "") || 0;
+      if (ub !== ua) return ub - ua;
+      return String(b?.id ?? "").localeCompare(String(a?.id ?? ""));
+    });
+  }
+
+  async function getActiveTrainingBlueprint() {
+    const all = await listTrainingBlueprints();
+    return all.find((bp) => bp.status === "active") ?? null;
+  }
+
+  async function saveTrainingBlueprint(
+    blueprintInput,
+    { createNewVersion = true } = {}
+  ) {
+    const clean = sanitizePlainValue(blueprintInput);
+    if (!clean || typeof clean !== "object" || Array.isArray(clean)) {
+      throw new Error("Le cadre d'entraînement (blueprint) doit être un objet.");
+    }
+
+    const allExisting = await listTrainingBlueprints();
+    const existingById =
+      typeof clean.id === "string" && clean.id.trim()
+        ? allExisting.find((bp) => bp.id === clean.id.trim()) ?? null
+        : null;
+
+    if (createNewVersion) {
+      const maxVersion = allExisting.reduce(
+        (maxV, bp) => Math.max(maxV, Number(bp?.versionNumber) || 0),
+        0
+      );
+      const ts = nowIso();
+      for (const bp of allExisting) {
+        if (bp.status === "active") {
+          await blueprintsStore.put({
+            ...bp,
+            status: "superseded",
+            updatedAt: ts,
+          });
+        }
+      }
+      const record = normalizeTrainingBlueprintRecord(
+        clean,
+        ts,
+        idGenerator,
+        existingById,
+        {
+          createNewVersion: true,
+          nextVersionNumber: maxVersion + 1,
+        }
+      );
+      return blueprintsStore.put(record);
+    }
+
+    const record = normalizeTrainingBlueprintRecord(
+      clean,
+      nowIso(),
+      idGenerator,
+      existingById,
+      { createNewVersion: false }
+    );
+    if (record.status === "active") {
+      const ts = nowIso();
+      for (const bp of allExisting) {
+        if (bp.id !== record.id && bp.status === "active") {
+          await blueprintsStore.put({
+            ...bp,
+            status: "superseded",
+            updatedAt: ts,
+          });
+        }
+      }
+    }
+    return blueprintsStore.put(record);
+  }
+
+  async function activateTrainingBlueprintVersion(id) {
+    const safeId = assertSafeKey(id, "L'identifiant de blueprint (`id`)");
+    const target = await blueprintsStore.get(safeId);
+    if (!target) {
+      throw new Error(`Blueprint introuvable : "${safeId}".`);
+    }
+    const ts = nowIso();
+    const all = await listTrainingBlueprints();
+    for (const bp of all) {
+      if (bp.id !== safeId && bp.status === "active") {
+        await blueprintsStore.put({
+          ...bp,
+          status: "superseded",
+          updatedAt: ts,
+        });
+      }
+    }
+    return blueprintsStore.put({
+      ...target,
+      status: "active",
+      updatedAt: ts,
+    });
+  }
+
+  async function deleteTrainingBlueprint(id) {
+    return blueprintsStore.remove(id);
+  }
+
   // --- FULL BACKUP EXPORT / IMPORT ---
   async function clearAllPlannerData() {
     await goalsStore.clear();
@@ -1477,6 +1671,7 @@ export function createPlannerStorage({
     await activitiesStore.clear();
     await wellnessStore.clear();
     await syncMetaStore.clear();
+    await blueprintsStore.clear();
   }
 
   async function exportAllPlannerData({ pretty = true } = {}) {
@@ -1489,6 +1684,7 @@ export function createPlannerStorage({
       intervals_activities,
       intervals_wellness,
       intervals_sync_meta,
+      training_blueprints,
     ] = await Promise.all([
       listGoals(),
       listMesocycles(),
@@ -1498,6 +1694,7 @@ export function createPlannerStorage({
       listIntervalsActivities(),
       listIntervalsWellness(),
       syncMetaStore.getAll(),
+      listTrainingBlueprints(),
     ]);
 
     const payload = {
@@ -1513,6 +1710,7 @@ export function createPlannerStorage({
         intervals_activities,
         intervals_wellness,
         intervals_sync_meta,
+        training_blueprints,
       },
     };
 
@@ -1567,6 +1765,7 @@ export function createPlannerStorage({
       intervals_activities: 0,
       intervals_wellness: 0,
       intervals_sync_meta: 0,
+      training_blueprints: 0,
     };
 
     if (Array.isArray(stores.goals)) {
@@ -1615,6 +1814,14 @@ export function createPlannerStorage({
         }
       }
     }
+    if (Array.isArray(stores.training_blueprints)) {
+      for (const item of stores.training_blueprints) {
+        if (item && typeof item === "object") {
+          await saveTrainingBlueprint(item, { createNewVersion: false });
+          counts.training_blueprints += 1;
+        }
+      }
+    }
 
     return counts;
   }
@@ -1651,6 +1858,11 @@ export function createPlannerStorage({
     listIntervalsWellness,
     getIntervalsSyncMeta,
     saveIntervalsSyncMeta,
+    saveTrainingBlueprint,
+    getActiveTrainingBlueprint,
+    listTrainingBlueprints,
+    activateTrainingBlueprintVersion,
+    deleteTrainingBlueprint,
     exportAllPlannerData,
     importAllPlannerData,
     clearAllPlannerData,
@@ -1686,6 +1898,11 @@ export const upsertIntervalsWellness = defaultStorage.upsertIntervalsWellness;
 export const listIntervalsWellness = defaultStorage.listIntervalsWellness;
 export const getIntervalsSyncMeta = defaultStorage.getIntervalsSyncMeta;
 export const saveIntervalsSyncMeta = defaultStorage.saveIntervalsSyncMeta;
+export const saveTrainingBlueprint = defaultStorage.saveTrainingBlueprint;
+export const getActiveTrainingBlueprint = defaultStorage.getActiveTrainingBlueprint;
+export const listTrainingBlueprints = defaultStorage.listTrainingBlueprints;
+export const activateTrainingBlueprintVersion = defaultStorage.activateTrainingBlueprintVersion;
+export const deleteTrainingBlueprint = defaultStorage.deleteTrainingBlueprint;
 export const exportAllPlannerData = defaultStorage.exportAllPlannerData;
 export const importAllPlannerData = defaultStorage.importAllPlannerData;
 export const clearAllPlannerData = defaultStorage.clearAllPlannerData;

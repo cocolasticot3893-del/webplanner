@@ -354,6 +354,7 @@
               </div>
             </div>
 
+            <div id="week-blueprint-banner" class="baseline-banner" hidden></div>
             <div id="week-baseline-comparison" class="baseline-banner" hidden></div>
 
             <div class="controls-bar">
@@ -456,7 +457,7 @@
       </section>
 
       <!-- =================================================================
-           ONGLET 3 : CAP & OBJECTIFS (COURT / MOYEN / LONG TERME)
+           ONGLET 3 : CAP & OBJECTIFS (DIAGNOSTIC, QUESTIONNAIRE & CADRE)
            ================================================================= -->
       <section
         id="panel-goals"
@@ -466,176 +467,327 @@
         hidden
       >
         <div class="panel-inner">
-          <section class="surface-block">
+          <!-- ZONE 1 : PRÉ-DIAGNOSTIC ACTIF DE CAPACITÉ -->
+          <section class="surface-block" id="capacity-diagnosis-panel">
             <div class="section-head">
               <div>
-                <h1 class="block-title">Exprimer mes objectifs en phrase libre (Gemini)</h1>
+                <h1 class="block-title">1. Pré-Diagnostic Actif de Capacité (Base Intervals.icu)</h1>
                 <p class="block-sub">
-                  Traduit vos objectifs en structure A/B/C + mésocycle (auto-switch Hydrogen/Flash ou repli déterministe hors-ligne)
+                  Constats objectifs sur 8 semaines : volume réel, sorties longues, dérive Pa:Hr, kBox et charge cognitive
+                </p>
+              </div>
+            </div>
+            <div id="diagnosis-metrics-grid" class="subscores-strip tabular-num"></div>
+            <div id="diagnosis-strengths-row" class="badges-wrap"></div>
+            <div id="diagnosis-limiters-row" class="badges-wrap"></div>
+          </section>
+
+          <!-- ZONE 2 : AMORÇAGE LIBRE (OU VIDE) & QUESTIONNAIRE HYBRIDE 2 TEMPS -->
+          <section class="surface-block" id="diagnostic-wizard-panel">
+            <div class="section-head">
+              <div>
+                <h2 class="block-title">2. Amorçage Libre &amp; Questionnaire Hybride en 2 Temps</h2>
+                <p class="block-sub">
+                  Décrivez vos envies ci-dessous ou laissez la barre vide : les 5 questions socles + 2–3 questions sur-mesure s'adaptent à vos données
                 </p>
               </div>
             </div>
             <div class="nl-goals-wrap">
               <label class="field full-span">
-                <span>Décrivez votre cap (dates, épreuves, W/kg, SV1/SV2/FTP, volume hebdo, kBox…)</span>
+                <span>Envie, cap ou nuance de départ (optionnel — peut rester vide)</span>
                 <textarea
-                  id="nl-goals-input"
+                  id="blueprint-seed-input"
                   rows="3"
-                  placeholder="Ex : Préparer l'Étape du Tour le 18 juillet 2027 en priorité A, monter mon SV2 à 365W et tenir 20h/semaine avec 2 séances kBox."
+                  placeholder="Ex : Garder mes 22h/semaine actuelles, tenir les watts après 2200 kJ en montagne, ou laissez vide pour partir uniquement de votre pré-diagnostic…"
                 ></textarea>
               </label>
               <div class="actions-row">
-                <button type="button" id="parse-nl-goals-btn" class="btn btn-primary">
-                  Traduire en objectifs structurés
+                <button type="button" id="start-questionnaire-btn" class="btn btn-primary">
+                  Générer / Adapter le Questionnaire de Cadrage
                 </button>
               </div>
-              <div id="nl-goals-preview" class="nl-preview-box" hidden></div>
+            </div>
+
+            <div id="diagnostic-questions-container" class="sessions-stack" hidden>
+              <div class="hairline-sep"></div>
+              <div class="section-head">
+                <h3 class="block-title">Temps 1 · 5 Questions Socles du Cadrage</h3>
+                <span class="pill-badge is-info">Pré-suggéré selon vos données</span>
+              </div>
+              <div id="core-questions-list" class="sessions-stack"></div>
+
+              <div class="hairline-sep"></div>
+              <div class="section-head">
+                <h3 class="block-title">Temps 2 · Questions Sur-Mesure Complémentaires</h3>
+                <span id="followup-source-badge" class="pill-badge">Analyse locale</span>
+              </div>
+              <div id="followup-questions-list" class="sessions-stack"></div>
+
+              <label class="field checkbox-field">
+                <input type="checkbox" id="sync-blueprint-goals-mesos-cb" checked />
+                <span>Synchroniser automatiquement les objectifs hiérarchiques et les 3 mésocycles (Accumulation, Transmutation, Réalisation)</span>
+              </label>
+
+              <div class="actions-row">
+                <button type="button" id="compile-blueprint-btn" class="btn btn-primary">
+                  Valider &amp; Compiler mon Cadre d'Entraînement (Nouvelle Version)
+                </button>
+              </div>
             </div>
           </section>
 
-          <div class="grid-two">
-            <section class="surface-block">
-              <div class="section-head">
-                <div>
-                  <h2 class="block-title">Objectifs Structurés (CRUD &amp; Progression)</h2>
-                  <p class="block-sub">
-                    Événements A/B/C, cibles physio et volume/santé
-                  </p>
-                </div>
+          <!-- ZONE 3 : CADRE D'ENTRAÎNEMENT ACTIF, VERSIONNÉ & TRANSFERT -->
+          <section class="surface-block" id="active-blueprint-panel">
+            <div class="section-head">
+              <div>
+                <h2 class="block-title">3. Cadre d'Entraînement Actif &amp; Directives de Transfert</h2>
+                <p id="active-blueprint-date" class="block-sub tabular-num">Aucun cadre compilé pour le moment</p>
               </div>
-              <form id="goal-form" class="form-grid">
-                <input type="hidden" name="editingGoalId" id="editing-goal-id" />
-                <label class="field full-span">
-                  <span>Titre de l'objectif</span>
-                  <input type="text" name="title" required placeholder="Ex. Cyclosportive Mont Ventoux" />
+              <div class="actions-row">
+                <span id="active-blueprint-version-badge" class="pill-badge">Aucun cadre</span>
+                <label class="field inline-field">
+                  <span class="visually-hidden">Version du cadre</span>
+                  <select id="blueprint-version-select" aria-label="Sélectionner une version du cadre"></select>
                 </label>
+                <button type="button" id="open-block-review-btn" class="btn btn-secondary btn-sm">
+                  Bilan Fin de Bloc (28j) &amp; Ajuster v(N+1)
+                </button>
+                <button type="button" id="delete-blueprint-btn" class="btn btn-danger btn-sm">
+                  Supprimer cette version
+                </button>
+              </div>
+            </div>
+
+            <div id="block-review-box" class="nl-preview-box" hidden></div>
+            <p id="active-blueprint-synthesis" class="evolution-note" hidden></p>
+            <div id="blueprint-hierarchy-grid" class="hierarchy-grid"></div>
+
+            <div id="blueprint-directives-wrapper" class="sessions-stack" hidden>
+              <div class="hairline-sep"></div>
+              <h3 class="block-title">Directives de Transfert Moteur (Éditable sur place)</h3>
+              <form id="blueprint-directives-form" class="form-grid">
                 <label class="field">
-                  <span>Horizon</span>
-                  <select name="horizon">
-                    <option value="short">Court terme</option>
-                    <option value="medium" selected>Moyen terme</option>
-                    <option value="long">Long terme</option>
+                  <span>Placement Stimulus</span>
+                  <select name="stimulusPlacement">
+                    <option value="fresh">À frais</option>
+                    <option value="fatigued_kj">Pré-fatigué (kJ)</option>
+                    <option value="mixed">Mixte (1 frais + 1 kJ)</option>
                   </select>
                 </label>
                 <label class="field">
-                  <span>Catégorie</span>
-                  <select name="category" id="goal-category-select">
-                    <option value="event">Événement A/B/C</option>
-                    <option value="physio">Cible Physio (SV1/SV2/FTP)</option>
-                    <option value="volume">Volume (h/sem)</option>
-                    <option value="health">Santé / Biomécanique</option>
+                  <span>Précharge cible (kJ)</span>
+                  <input type="number" name="preloadKjTarget" min="0" max="3000" step="50" class="tabular-num" />
+                </label>
+                <label class="field">
+                  <span>Signature effort</span>
+                  <select name="effortSignature">
+                    <option value="steady_tte">Continu / Seuil TTE</option>
+                    <option value="climbing_torque">Couple / Montagne</option>
+                    <option value="stochastic_surges">Relances / Punch</option>
+                    <option value="all_round">Polyvalent</option>
                   </select>
                 </label>
                 <label class="field">
-                  <span>Priorité</span>
-                  <select name="priority">
-                    <option value="A">A (Majeur / Affûtage 14j)</option>
-                    <option value="B" selected>B (Intermédiaire / Affûtage 6j)</option>
-                    <option value="C">C (Préparatoire)</option>
+                  <span>Rythme périodisation</span>
+                  <select name="periodizationRhythm">
+                    <option value="3:1">Cycle 3:1</option>
+                    <option value="2:1">Cycle 2:1</option>
+                    <option value="block_issurin">Blocs Issurin</option>
                   </select>
                 </label>
                 <label class="field">
-                  <span>Date cible</span>
-                  <input type="date" name="targetDate" class="tabular-num" />
-                </label>
-                <label class="field" id="goal-target-value-field">
-                  <span id="goal-target-value-label">CTL cible</span>
-                  <input
-                    type="number"
-                    step="0.5"
-                    name="targetValue"
-                    id="goal-target-value-input"
-                    class="tabular-num"
-                    placeholder="85"
-                  />
-                </label>
-                <label class="field" id="goal-metric-field" hidden>
-                  <span>Métrique physio</span>
-                  <select name="metricKey">
-                    <option value="ftpW">FTP (W)</option>
-                    <option value="sv1W">SV1 (W)</option>
-                    <option value="sv2W">SV2 (W)</option>
-                    <option value="wPerKg">Puissance/Poids (W/kg)</option>
-                    <option value="weightKg">Poids (kg)</option>
+                  <span>Modèle intensité</span>
+                  <select name="intensityModel">
+                    <option value="POLARIZED">Polarisé</option>
+                    <option value="PYRAMIDAL">Pyramidal</option>
+                    <option value="THRESHOLD">Seuil</option>
                   </select>
+                </label>
+                <label class="field">
+                  <span>Volume cible (h/sem)</span>
+                  <input type="number" name="targetWeeklyHours" min="2" max="40" step="0.5" class="tabular-num" />
+                </label>
+                <label class="field">
+                  <span>kBox / sem (0–2)</span>
+                  <input type="number" name="kboxPerWeek" min="0" max="2" step="1" class="tabular-num" />
+                </label>
+                <label class="field">
+                  <span>Mobilité / sem (0–5)</span>
+                  <input type="number" name="mobilityPerWeek" min="0" max="5" step="1" class="tabular-num" />
+                </label>
+                <label class="field">
+                  <span>Souffle &amp; Récup / sem (0–5)</span>
+                  <input type="number" name="breathRecoveryPerWeek" min="0" max="5" step="1" class="tabular-num" />
+                </label>
+                <label class="field">
+                  <span>Mental JITAI / sem (0–4)</span>
+                  <input type="number" name="mentalPerWeek" min="0" max="4" step="1" class="tabular-num" />
                 </label>
                 <div class="actions-row full-span">
-                  <button type="submit" id="goal-submit-btn" class="btn btn-primary">
-                    Ajouter l'objectif
-                  </button>
-                  <button type="button" id="goal-cancel-edit-btn" class="btn btn-ghost" hidden>
-                    Annuler édition
+                  <button type="submit" class="btn btn-secondary btn-sm">
+                    Enregistrer réglages de transfert (sur place)
                   </button>
                 </div>
               </form>
-              <div id="goals-list" class="sessions-stack"></div>
-            </section>
+              <div id="blueprint-transfer-matrix" class="sessions-stack"></div>
+            </div>
 
-            <section class="surface-block">
-              <div class="section-head">
-                <div>
-                  <h2 class="block-title">Mésocycles &amp; Snapshot Long Terme</h2>
-                  <p class="block-sub">
-                    Blocs 3–8 semaines et synthèse DuckDB / API Intervals
-                  </p>
+            <div class="actions-row">
+              <button type="button" id="apply-blueprint-to-week-btn" class="btn btn-primary" disabled>
+                Générer ma Semaine avec ce Cadre →
+              </button>
+            </div>
+          </section>
+
+          <!-- ZONE 4 : GESTION FINE DES JALONS & MÉSOCYCLES -->
+          <details class="surface-block" id="fine-goals-details">
+            <summary class="block-summary">
+              4. Gestion fine des Jalons &amp; Mésocycles (CRUD unitaire &amp; Snapshot Drive)
+            </summary>
+            <div class="grid-two">
+              <section class="surface-block">
+                <div class="section-head">
+                  <div>
+                    <h2 class="block-title">Objectifs Structurés (CRUD &amp; Progression)</h2>
+                    <p class="block-sub">
+                      Événements A/B/C, cibles physio et volume/santé
+                    </p>
+                  </div>
                 </div>
-              </div>
+                <form id="goal-form" class="form-grid">
+                  <input type="hidden" name="editingGoalId" id="editing-goal-id" />
+                  <label class="field full-span">
+                    <span>Titre de l'objectif</span>
+                    <input type="text" name="title" required placeholder="Ex. Cyclosportive Mont Ventoux" />
+                  </label>
+                  <label class="field">
+                    <span>Horizon</span>
+                    <select name="horizon">
+                      <option value="short">Court terme</option>
+                      <option value="medium" selected>Moyen terme</option>
+                      <option value="long">Long terme</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>Catégorie</span>
+                    <select name="category" id="goal-category-select">
+                      <option value="event">Événement A/B/C</option>
+                      <option value="physio">Cible Physio (SV1/SV2/FTP)</option>
+                      <option value="volume">Volume (h/sem)</option>
+                      <option value="health">Santé / Biomécanique</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>Priorité</span>
+                    <select name="priority">
+                      <option value="A">A (Majeur / Affûtage 14j)</option>
+                      <option value="B" selected>B (Intermédiaire / Affûtage 6j)</option>
+                      <option value="C">C (Préparatoire)</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>Date cible</span>
+                    <input type="date" name="targetDate" class="tabular-num" />
+                  </label>
+                  <label class="field" id="goal-target-value-field">
+                    <span id="goal-target-value-label">CTL cible</span>
+                    <input
+                      type="number"
+                      step="0.5"
+                      name="targetValue"
+                      id="goal-target-value-input"
+                      class="tabular-num"
+                      placeholder="85"
+                    />
+                  </label>
+                  <label class="field" id="goal-metric-field" hidden>
+                    <span>Métrique physio</span>
+                    <select name="metricKey">
+                      <option value="ftpW">FTP (W)</option>
+                      <option value="sv1W">SV1 (W)</option>
+                      <option value="sv2W">SV2 (W)</option>
+                      <option value="wPerKg">Puissance/Poids (W/kg)</option>
+                      <option value="weightKg">Poids (kg)</option>
+                    </select>
+                  </label>
+                  <div class="actions-row full-span">
+                    <button type="submit" id="goal-submit-btn" class="btn btn-primary">
+                      Ajouter l'objectif
+                    </button>
+                    <button type="button" id="goal-cancel-edit-btn" class="btn btn-ghost" hidden>
+                      Annuler édition
+                    </button>
+                  </div>
+                </form>
+                <div id="goals-list" class="sessions-stack"></div>
+              </section>
 
-              <form id="mesocycle-form" class="form-grid">
-                <input type="hidden" name="editingMesoId" id="editing-meso-id" />
-                <label class="field full-span">
-                  <span>Nom du mésocycle</span>
-                  <input type="text" name="name" required placeholder="Bloc Base Polarisé 4 sem" />
-                </label>
-                <label class="field">
-                  <span>Date début</span>
-                  <input type="date" name="startDate" class="tabular-num" />
-                </label>
-                <label class="field">
-                  <span>Durée (3–8 sem)</span>
-                  <input type="number" name="durationWeeks" min="3" max="8" value="4" class="tabular-num" />
-                </label>
-                <label class="field">
-                  <span>Modèle</span>
-                  <select name="distributionModel">
-                    <option value="polarized">Polarisé</option>
-                    <option value="pyramidal">Pyramidal</option>
-                    <option value="threshold">Seuil</option>
-                    <option value="block">Bloc</option>
-                    <option value="hybrid">Hybride</option>
-                  </select>
-                </label>
+              <section class="surface-block">
+                <div class="section-head">
+                  <div>
+                    <h2 class="block-title">Mésocycles &amp; Snapshot Long Terme</h2>
+                    <p class="block-sub">
+                      Blocs 3–8 semaines et synthèse DuckDB / API Intervals
+                    </p>
+                  </div>
+                </div>
+
+                <form id="mesocycle-form" class="form-grid">
+                  <input type="hidden" name="editingMesoId" id="editing-meso-id" />
+                  <label class="field full-span">
+                    <span>Nom du mésocycle</span>
+                    <input type="text" name="name" required placeholder="Bloc Base Polarisé 4 sem" />
+                  </label>
+                  <label class="field">
+                    <span>Date début</span>
+                    <input type="date" name="startDate" class="tabular-num" />
+                  </label>
+                  <label class="field">
+                    <span>Durée (3–8 sem)</span>
+                    <input type="number" name="durationWeeks" min="3" max="8" value="4" class="tabular-num" />
+                  </label>
+                  <label class="field">
+                    <span>Modèle</span>
+                    <select name="distributionModel">
+                      <option value="polarized">Polarisé</option>
+                      <option value="pyramidal">Pyramidal</option>
+                      <option value="threshold">Seuil</option>
+                      <option value="block">Bloc</option>
+                      <option value="hybrid">Hybride</option>
+                    </select>
+                  </label>
+                  <div class="actions-row">
+                    <button type="submit" id="meso-submit-btn" class="btn btn-secondary">
+                      Créer Mésocycle
+                    </button>
+                    <button type="button" id="meso-cancel-edit-btn" class="btn btn-ghost" hidden>
+                      Annuler
+                    </button>
+                  </div>
+                </form>
+                <div id="mesocycles-list" class="sessions-stack"></div>
+
+                <div class="hairline-sep"></div>
+
+                <div id="snapshot-summary" class="snapshot-box"></div>
                 <div class="actions-row">
-                  <button type="submit" id="meso-submit-btn" class="btn btn-secondary">
-                    Créer Mésocycle
+                  <button type="button" id="pull-drive-snapshot-btn" class="btn btn-primary btn-sm">
+                    Pull Snapshot Drive
                   </button>
-                  <button type="button" id="meso-cancel-edit-btn" class="btn btn-ghost" hidden>
-                    Annuler
+                  <button type="button" id="push-drive-snapshot-btn" class="btn btn-ghost btn-sm">
+                    Push État Drive
                   </button>
+                  <button type="button" id="build-fallback-90d-btn" class="btn btn-secondary btn-sm">
+                    Repli 90j (Mode Van)
+                  </button>
+                  <label class="btn btn-ghost btn-sm file-btn">
+                    Importer JSON
+                    <input type="file" id="import-snapshot-file" accept=".json,application/json" hidden />
+                  </label>
                 </div>
-              </form>
-              <div id="mesocycles-list" class="sessions-stack"></div>
-
-              <div class="hairline-sep"></div>
-
-              <div id="snapshot-summary" class="snapshot-box"></div>
-              <div class="actions-row">
-                <button type="button" id="pull-drive-snapshot-btn" class="btn btn-primary btn-sm">
-                  Pull Snapshot Drive
-                </button>
-                <button type="button" id="push-drive-snapshot-btn" class="btn btn-ghost btn-sm">
-                  Push État Drive
-                </button>
-                <button type="button" id="build-fallback-90d-btn" class="btn btn-secondary btn-sm">
-                  Repli 90j (Mode Van)
-                </button>
-                <label class="btn btn-ghost btn-sm file-btn">
-                  Importer JSON
-                  <input type="file" id="import-snapshot-file" accept=".json,application/json" hidden />
-                </label>
-              </div>
-            </section>
-          </div>
+              </section>
+            </div>
+          </details>
 
           <section class="surface-block">
             <div class="section-head">

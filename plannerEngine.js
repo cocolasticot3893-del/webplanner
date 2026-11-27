@@ -848,6 +848,109 @@ function resolveDayTypicalMin(footprint, dayIndex) {
   return fallback !== null && fallback > 0 ? clip(Math.round(fallback), 20, 600) : null;
 }
 
+const VALID_STIMULUS_PLACEMENTS = new Set(["fresh", "fatigued_kj", "mixed"]);
+const VALID_EFFORT_SIGNATURES = new Set([
+  "steady_tte",
+  "climbing_torque",
+  "stochastic_surges",
+  "all_round",
+]);
+const VALID_LIMITERS = new Set([
+  "durability_kj",
+  "sv2_tte",
+  "vo2_ceiling",
+  "sv1_fatmax",
+  "neuromuscular",
+]);
+const VALID_RHYTHMS = new Set(["3:1", "2:1", "block_issurin"]);
+const VALID_VOLUME_STRATEGIES = new Set(["maintain", "build", "consolidate"]);
+
+/**
+ * Normalise l'objet `engineDirectives` issu d'un Cadre d'Entraînement (`trainingBlueprint`).
+ */
+function normalizeEngineDirectives(rawDirectives) {
+  if (!rawDirectives || typeof rawDirectives !== "object") return null;
+
+  const rawPlacement = String(rawDirectives.stimulusPlacement ?? "fresh")
+    .toLowerCase()
+    .trim();
+  const stimulusPlacement = VALID_STIMULUS_PLACEMENTS.has(rawPlacement)
+    ? rawPlacement
+    : "fresh";
+
+  const rawPreload = finiteOrNull(rawDirectives.preloadKjTarget);
+  const preloadKjTarget =
+    rawPreload !== null && rawPreload > 0
+      ? clip(Math.round(rawPreload), 400, 5000)
+      : 2000;
+
+  const rawSig = String(rawDirectives.effortSignature ?? "all_round")
+    .toLowerCase()
+    .trim();
+  const effortSignature = VALID_EFFORT_SIGNATURES.has(rawSig)
+    ? rawSig
+    : "all_round";
+
+  const rawLimiter = String(rawDirectives.primaryLimiter ?? "durability_kj")
+    .toLowerCase()
+    .trim();
+  const primaryLimiter = VALID_LIMITERS.has(rawLimiter)
+    ? rawLimiter
+    : "durability_kj";
+
+  const rawRhythm = String(rawDirectives.periodizationRhythm ?? "3:1")
+    .toLowerCase()
+    .trim();
+  const periodizationRhythm = VALID_RHYTHMS.has(rawRhythm) ? rawRhythm : "3:1";
+
+  const rawModel = String(rawDirectives.intensityModel ?? "POLARIZED")
+    .toUpperCase()
+    .trim();
+  const intensityModel = MODEL_RATIOS[rawModel] ? rawModel : "POLARIZED";
+
+  let volumeDirective = null;
+  if (rawDirectives.volumeDirective && typeof rawDirectives.volumeDirective === "object") {
+    const vd = rawDirectives.volumeDirective;
+    const rawStrat = String(vd.strategy ?? "maintain").toLowerCase().trim();
+    const strategy = VALID_VOLUME_STRATEGIES.has(rawStrat) ? rawStrat : "maintain";
+    const baseH = finiteOrNull(vd.baselineHours);
+    const targetH = finiteOrNull(vd.targetWeeklyHours);
+    const rampPct = finiteOrNull(vd.maxWeeklyRampPct);
+    volumeDirective = {
+      strategy,
+      baselineHours: baseH !== null && baseH > 0 ? clip(baseH, 1, 45) : null,
+      targetWeeklyHours: targetH !== null && targetH > 0 ? clip(targetH, 1, 45) : null,
+      maxWeeklyRampPct: rampPct !== null ? clip(rampPct, 0, 15) : 10,
+    };
+  }
+
+  const hq =
+    rawDirectives.holisticQuotas && typeof rawDirectives.holisticQuotas === "object"
+      ? rawDirectives.holisticQuotas
+      : {};
+  const holisticQuotas = {
+    kboxPerWeek: clip(Math.round(finiteOrNull(hq.kboxPerWeek) ?? 2), 0, 2),
+    mobilityPerWeek: clip(Math.round(finiteOrNull(hq.mobilityPerWeek) ?? 2), 0, 5),
+    breathRecoveryPerWeek: clip(
+      Math.round(finiteOrNull(hq.breathRecoveryPerWeek) ?? 2),
+      0,
+      5
+    ),
+    mentalPerWeek: clip(Math.round(finiteOrNull(hq.mentalPerWeek) ?? 1), 0, 4),
+  };
+
+  return {
+    stimulusPlacement,
+    preloadKjTarget,
+    effortSignature,
+    primaryLimiter,
+    periodizationRhythm,
+    intensityModel,
+    volumeDirective,
+    holisticQuotas,
+  };
+}
+
 /**
  * Construit un libellé court reliant la séance générée à l'existant et à l'objectif.
  */
@@ -858,6 +961,8 @@ function buildSessionEvolutionNote({
   dayTypicalMin,
   footprint,
   trajectoryContext,
+  directives = null,
+  transferApplied = null,
 }) {
   const baseLabel =
     dayTypicalMin !== null
@@ -865,6 +970,28 @@ function buildSessionEvolutionNote({
       : footprint?.weeklyHoursAvg
         ? `Base ${Math.round(footprint.weeklyHoursAvg * 10) / 10}h/sem`
         : "Calibrage trajectoire";
+
+  if (directives && transferApplied) {
+    const placeTxt =
+      transferApplied.placementMode === "fatigued_kj" &&
+      transferApplied.preloadKjEstimated > 0
+        ? `post-${transferApplied.preloadKjEstimated} kJ (Durabilité)`
+        : "Frais";
+    const blockMatch = String(compiledName ?? "").match(
+      /\b(\d+x\d+m|\d+x\(\d+m\+\d+m\)|30\/15|Tabata|\d+x12s)\b/i
+    );
+    const blockTxt = blockMatch ? blockMatch[1] : formatIcuDuration(durationMin);
+    if (slotType === "LONG_Z1") {
+      return `${baseLabel} · Cadre : Sortie longue ${formatIcuDuration(durationMin)} ${placeTxt}`;
+    }
+    if (slotType === "KEY_Z2" || slotType === "KEY_Z3") {
+      return `${baseLabel} · Cadre : ${compiledName.split("·")[0].trim()} ${blockTxt} ${placeTxt}`;
+    }
+    if (slotType === "KBOX_STRENGTH") {
+      return `${baseLabel} · Cadre : Force kBox (${directives.primaryLimiter})`;
+    }
+    return `${baseLabel} · Cadre : Endurance SV1 (${formatIcuDuration(durationMin)})`;
+  }
 
   const physioGaps = Array.isArray(trajectoryContext?.goalGaps)
     ? trajectoryContext.goalGaps.filter((g) => g.category === "physio")
@@ -908,6 +1035,7 @@ export function computeHorizonTrajectory({
   athleteProfile = {},
   horizonSnapshot = null,
   athleteFootprint = null,
+  trainingBlueprint = null,
   nowIso,
 } = {}) {
   const safeNow = nowIso ? new Date(nowIso) : new Date();
@@ -927,6 +1055,7 @@ export function computeHorizonTrajectory({
     horizonSnapshot?.baselines60d ??
     null;
 
+  const directives = normalizeEngineDirectives(trainingBlueprint?.engineDirectives);
   const normFp = normalizeAthleteFootprint(athleteFootprint, horizonSnapshot);
 
   const ctl0 = Math.max(
@@ -946,8 +1075,15 @@ export function computeHorizonTrajectory({
 
   const cogLoadMedian = finiteOrNull(bio60?.CogLoadUA?.median) ?? 0;
   const age = finiteOrNull(athleteProfile?.age) ?? 35;
+  const isIssurinBlock = directives?.periodizationRhythm === "block_issurin";
   const cycleLength =
-    age >= 45 || ctl0 >= 85 || cogLoadMedian > 50 ? 3 : 4; // 2:1 vs 3:1
+    directives?.periodizationRhythm === "2:1" || isIssurinBlock
+      ? 3
+      : directives?.periodizationRhythm === "3:1"
+        ? 4
+        : age >= 45 || ctl0 >= 85 || cogLoadMedian > 50
+          ? 3
+          : 4; // 2:1 vs 3:1
 
   const activeGoals = (Array.isArray(goals) ? goals : []).filter(
     (g) => g && g.status !== "archived" && g.status !== "completed"
@@ -1010,12 +1146,25 @@ export function computeHorizonTrajectory({
     mesocycles?.[0] ??
     null;
 
-  const anchoredBaselineHours = normFp.weeklyHoursAvg;
-  const anchoredBaselineTss = normFp.weeklyTssAvg;
+  const directiveVol = directives?.volumeDirective ?? null;
+  const anchoredBaselineHours =
+    normFp.weeklyHoursAvg ?? directiveVol?.baselineHours ?? null;
+  const anchoredBaselineTss =
+    normFp.weeklyTssAvg ??
+    (anchoredBaselineHours !== null
+      ? Math.round(anchoredBaselineHours * 100 * 0.68 * 0.68)
+      : null);
   const useFootprintAnchor =
-    normFp.hasSnapshotVolume &&
+    (normFp.hasSnapshotVolume || directiveVol !== null) &&
     anchoredBaselineHours !== null &&
     anchoredBaselineTss !== null;
+
+  const effectiveTargetVolHours =
+    directiveVol?.targetWeeklyHours ?? targetVolumeHours;
+  const maxRampRatio =
+    directiveVol?.maxWeeklyRampPct != null
+      ? directiveVol.maxWeeklyRampPct / 100
+      : 0.10;
 
   let simCtl = ctl0;
   let simAtl = atl0;
@@ -1027,18 +1176,19 @@ export function computeHorizonTrajectory({
   const weeks = [];
 
   const volumeDeltaRatio =
-    useFootprintAnchor && targetVolumeHours !== null
-      ? Math.abs(targetVolumeHours - anchoredBaselineHours) /
+    useFootprintAnchor && effectiveTargetVolHours !== null
+      ? Math.abs(effectiveTargetVolHours - anchoredBaselineHours) /
         Math.max(1, anchoredBaselineHours)
       : 0;
   const isExplicitVolumeFocus =
     useFootprintAnchor &&
-    targetVolumeHours !== null &&
-    volumeDeltaRatio > 0.05 &&
-    (!primaryEvent ||
-      (prioRank[primaryVolumeGoal?.priority] ?? 9) <=
-        (prioRank[primaryEvent?.priority] ?? 9) ||
-      targetVolumeHours > anchoredBaselineHours);
+    (directiveVol?.strategy === "build" ||
+      (effectiveTargetVolHours !== null &&
+        volumeDeltaRatio > 0.05 &&
+        (!primaryEvent ||
+          (prioRank[primaryVolumeGoal?.priority] ?? 9) <=
+            (prioRank[primaryEvent?.priority] ?? 9) ||
+          effectiveTargetVolHours > anchoredBaselineHours)));
 
   for (let w = 0; w < horizonWeeks; w++) {
     const weekStart = new Date(baseDate.getTime() + w * 7 * 86400000);
@@ -1066,11 +1216,17 @@ export function computeHorizonTrajectory({
       daysToEvent !== null &&
       daysToEvent >= 0 &&
       daysToEvent < taperDays + 7;
-    const isDeload = !inTaper && (w + 1) % cycleLength === 0;
+    const isDeload = !inTaper && !isIssurinBlock && (w + 1) % cycleLength === 0;
+    const issurinLabels = ["Accumulation", "Transmutation", "Réalisation"];
+    const issurinBlock =
+      isIssurinBlock && !inTaper ? issurinLabels[w % 3] : null;
 
     let phase = "BASE";
     let ifTarget = 0.68;
-    let modelType = activeMeso?.distributionModel?.toUpperCase?.() || "POLARIZED";
+    let modelType =
+      directives?.intensityModel ||
+      activeMeso?.distributionModel?.toUpperCase?.() ||
+      "POLARIZED";
     let plannedRamp = Math.min(4.0, getMaxSafeRampRate(simCtl));
     let weeklyTss;
     let durationMinTarget;
@@ -1105,10 +1261,21 @@ export function computeHorizonTrajectory({
         );
       }
     } else {
-      if (daysToEvent !== null && daysToEvent <= 28) {
+      if (issurinBlock) {
+        if (issurinBlock === "Accumulation") {
+          phase = "ACCUMULATION";
+          ifTarget = 0.69;
+        } else if (issurinBlock === "Transmutation") {
+          phase = "TRANSMUTATION";
+          ifTarget = 0.74;
+        } else {
+          phase = "REALISATION";
+          ifTarget = 0.76;
+        }
+      } else if (daysToEvent !== null && daysToEvent <= 28) {
         phase = "SPECIFIC";
         ifTarget = 0.74;
-        modelType = "PYRAMIDAL";
+        if (!directives?.intensityModel) modelType = "PYRAMIDAL";
       } else if (daysToEvent !== null && daysToEvent <= 56) {
         phase = "BUILD";
         ifTarget = 0.72;
@@ -1116,11 +1283,23 @@ export function computeHorizonTrajectory({
 
       if (useFootprintAnchor) {
         let nextHours;
-        if (isExplicitVolumeFocus && phase !== "SPECIFIC") {
+        if (issurinBlock === "Réalisation") {
+          nextHours = anchoredBaselineHours * 0.80;
+        } else if (issurinBlock === "Transmutation") {
+          nextHours = anchoredBaselineHours * 0.96;
+        } else if (directiveVol?.strategy === "consolidate") {
+          nextHours = anchoredBaselineHours * 0.90;
+        } else if (directiveVol?.strategy === "maintain") {
+          nextHours = anchoredBaselineHours;
+        } else if (
+          (directiveVol?.strategy === "build" || isExplicitVolumeFocus) &&
+          effectiveTargetVolHours !== null &&
+          phase !== "SPECIFIC"
+        ) {
           nextHours =
-            targetVolumeHours >= simHours
-              ? Math.min(targetVolumeHours, simHours * 1.10)
-              : Math.max(targetVolumeHours, simHours * 0.90);
+            effectiveTargetVolHours >= simHours
+              ? Math.min(effectiveTargetVolHours, simHours * (1 + maxRampRatio))
+              : Math.max(effectiveTargetVolHours, simHours * 0.90);
         } else if (phase === "SPECIFIC") {
           nextHours = anchoredBaselineHours * 0.95;
         } else if (phase === "BUILD" || physioGoals.length > 0) {
@@ -1135,17 +1314,19 @@ export function computeHorizonTrajectory({
         simHours = nextHours;
 
         const intensityAdj =
-          phase === "SPECIFIC"
-            ? 1.05
-            : phase === "BUILD" || physioGoals.length > 0
-              ? 1.03
-              : 1.0;
+          issurinBlock === "Réalisation"
+            ? 1.06
+            : issurinBlock === "Transmutation" || phase === "SPECIFIC"
+              ? 1.05
+              : phase === "BUILD" || physioGoals.length > 0
+                ? 1.03
+                : 1.0;
         const rawAnchoredTss = Math.round(
           anchoredBaselineTss *
             (nextHours / Math.max(1, anchoredBaselineHours)) *
             intensityAdj
         );
-        const maxRampedTss = Math.round(peakBlockTss * 1.10);
+        const maxRampedTss = Math.round(peakBlockTss * (1 + Math.max(0.10, maxRampRatio)));
         weeklyTss = Math.max(120, Math.min(rawAnchoredTss, maxRampedTss));
         peakBlockHours = Math.max(peakBlockHours, simHours);
         peakBlockTss = Math.max(peakBlockTss, weeklyTss);
@@ -1163,6 +1344,9 @@ export function computeHorizonTrajectory({
         }
         plannedRamp = candidateRamp;
         weeklyTss = Math.max(120, Math.round(candidateTss));
+        if (issurinBlock === "Réalisation") {
+          weeklyTss = Math.max(120, Math.round(peakBlockTss * 0.80));
+        }
         peakBlockTss = Math.max(peakBlockTss, weeklyTss);
         durationMinTarget = Math.round(
           (weeklyTss / (100 * ifTarget * ifTarget)) * 60
@@ -1180,6 +1364,7 @@ export function computeHorizonTrajectory({
       startDate: weekStartYmd,
       endDate: weekEndYmd,
       phase,
+      issurinBlock,
       isDeload,
       inTaper,
       modelType,
@@ -1247,11 +1432,11 @@ export function computeHorizonTrajectory({
 
   const w0 = weeks[0];
   const baselineHours =
-    normFp.weeklyHoursAvg !== null
-      ? Math.round(normFp.weeklyHoursAvg * 10) / 10
+    anchoredBaselineHours !== null
+      ? Math.round(anchoredBaselineHours * 10) / 10
       : Math.round((w0.durationMinTarget / 60) * 10) / 10;
   const baselineTss =
-    normFp.weeklyTssAvg !== null ? normFp.weeklyTssAvg : w0.tssTarget;
+    anchoredBaselineTss !== null ? anchoredBaselineTss : w0.tssTarget;
   const targetHours = Math.round((w0.durationMinTarget / 60) * 10) / 10;
   const targetTss = w0.tssTarget;
   const deltaHours = Math.round((targetHours - baselineHours) * 10) / 10;
@@ -1265,9 +1450,12 @@ export function computeHorizonTrajectory({
   if (w0.inTaper) {
     objectiveFocus = "EVENT_A_B_TAPER";
     rationale = `Affûtage pré-événement ${primaryEvent?.priority ?? "A/B"} : réduction exponentielle depuis ${baselineHours}h/sem (${deltaPct >= 0 ? "+" : ""}${deltaPct} %).`;
+  } else if (directiveVol?.strategy === "consolidate") {
+    objectiveFocus = "CONSOLIDATION";
+    rationale = `Consolidation qualitative (${targetHours}h/sem, ${deltaPct} %) pour fraîcheur neuromusculaire.`;
   } else if (isExplicitVolumeFocus) {
     objectiveFocus = "VOLUME";
-    rationale = `Objectif volume ${targetVolumeHours}h/sem : rampe sécurisée max +10 %/sem depuis ${baselineHours}h/sem (cible S1 : ${targetHours}h).`;
+    rationale = `Objectif volume ${effectiveTargetVolHours}h/sem : rampe sécurisée max +${Math.round(maxRampRatio * 100)} %/sem depuis ${baselineHours}h/sem (cible S1 : ${targetHours}h).`;
   } else if (physioGoals.length > 0) {
     objectiveFocus = "PHYSIO_SV1_SV2_FTP";
     const metricsTxt = physioGoals
@@ -1291,7 +1479,7 @@ export function computeHorizonTrajectory({
   };
 
   return {
-    cyclePattern: cycleLength === 3 ? "2:1" : "3:1",
+    cyclePattern: isIssurinBlock ? "block_issurin" : cycleLength === 3 ? "2:1" : "3:1",
     currentCtl: Math.round(ctl0 * 10) / 10,
     currentAtl: Math.round(atl0 * 10) / 10,
     maxSustainableCtl: finiteOrNull(loadEnv?.maxSustainableCtl),
@@ -1301,6 +1489,7 @@ export function computeHorizonTrajectory({
     baselineWeeklyHours: baselineHours,
     baselineWeeklyTss: baselineTss,
     athleteFootprint: normFp.hasExplicitFootprint ? athleteFootprint : null,
+    activeDirectives: directives,
     objectiveFocus,
     evolutionDelta,
     primaryEvent,
@@ -1498,8 +1687,23 @@ export function allocateWeeklyPlan(input) {
     maxTier <= 1 ? 0 : Math.min(3, Math.max(minAdmissibleKeys, rawKeysTarget));
 
   const shareZ3 = p2 + p3 > 0 ? p3 / (p2 + p3) : 0.5;
-  const targetZ3 = maxTier >= 3 ? Math.round(totalKeysTarget * shareZ3) : 0;
-  const targetZ2 = maxTier >= 2 ? Math.max(0, totalKeysTarget - targetZ3) : 0;
+  let targetZ3 = maxTier >= 3 ? Math.round(totalKeysTarget * shareZ3) : 0;
+  let targetZ2 = maxTier >= 2 ? Math.max(0, totalKeysTarget - targetZ3) : 0;
+  const primaryLimiter = String(targets.primaryLimiter ?? "").toLowerCase();
+  if (primaryLimiter === "vo2_ceiling" && maxTier >= 3 && totalKeysTarget >= 1) {
+    targetZ3 = Math.max(targetZ3, Math.min(2, totalKeysTarget));
+    targetZ2 = Math.max(0, totalKeysTarget - targetZ3);
+  } else if (
+    (primaryLimiter === "sv2_tte" || primaryLimiter === "sv1_fatmax") &&
+    maxTier >= 2 &&
+    totalKeysTarget >= 1
+  ) {
+    targetZ2 = Math.max(targetZ2, Math.min(2, totalKeysTarget));
+    targetZ3 = maxTier >= 3 ? Math.max(0, totalKeysTarget - targetZ2) : 0;
+  } else if (primaryLimiter === "neuromuscular" && maxTier >= 3 && totalKeysTarget >= 1) {
+    targetZ3 = Math.max(1, targetZ3);
+    targetZ2 = maxTier >= 2 ? Math.max(0, totalKeysTarget - targetZ3) : 0;
+  }
   const lockedZ3 = lockedEvents.filter((e) => e.intensityTier === 3).length;
   const lockedZ2 = lockedEvents.filter((e) => e.intensityTier === 2).length;
   const nZ3 = Math.max(0, targetZ3 - lockedZ3);
@@ -1878,6 +2082,8 @@ export function generateWeeklyDraft({
   existingRemoteEvents = [],
   athleteProfile = {},
   athleteFootprint = null,
+  trainingBlueprint = null,
+  overrideModelType = false,
   sisterAppUrls = DEFAULT_SISTER_APP_URLS,
   distributionMode = "TIZ",
   modelType = "POLARIZED",
@@ -1887,6 +2093,12 @@ export function generateWeeklyDraft({
   const blockRun = Boolean(readinessResult?.gates?.blockRunAndPlyo);
   const ankleStop = readinessResult?.gates?.ankle === "ANKLE_WBLT_STOP";
   const ankleWarn = readinessResult?.gates?.ankle === "ANKLE_WBLT_WARNING";
+
+  const directives = normalizeEngineDirectives(
+    trainingBlueprint?.engineDirectives ?? trajectoryContext?.activeDirectives ?? null
+  );
+  const effectiveModelType =
+    directives && !overrideModelType ? directives.intensityModel : modelType;
 
   const resolvedFootprint =
     athleteFootprint ?? trajectoryContext?.athleteFootprint ?? null;
@@ -1977,7 +2189,7 @@ export function generateWeeklyDraft({
 
   const currentWeekTraj = trajectoryContext?.currentWeek ?? {};
   const ratio =
-    MODEL_RATIOS[String(modelType).toUpperCase()] ?? MODEL_RATIOS.POLARIZED;
+    MODEL_RATIOS[String(effectiveModelType).toUpperCase()] ?? MODEL_RATIOS.POLARIZED;
   const volMult = clip(finiteOrNull(readinessResult?.volumeMultiplier) ?? 1.0, 0, 1.5);
 
   const rawBaseTss = finiteOrNull(currentWeekTraj.tssTarget);
@@ -1990,6 +2202,14 @@ export function generateWeeklyDraft({
     3
   );
   const safeCtl0 = Math.max(0, finiteOrNull(trajectoryContext?.currentCtl) ?? 50);
+  const redVeto =
+    readinessResult?.tier === "RED_OFF_RECOVERY" ||
+    readinessResult?.gates?.sncSnaCritical;
+  const kboxTargetCount = redVeto
+    ? 0
+    : directives
+      ? directives.holisticQuotas.kboxPerWeek
+      : 2;
 
   const solved = allocateWeeklyPlan({
     targets: {
@@ -1997,13 +2217,10 @@ export function generateWeeklyDraft({
       durationMinTarget: Math.round(baseDur * volMult),
       zoneMode: distributionMode,
       zoneRatio: ratio,
-      kboxCount:
-        readinessResult?.tier === "RED_OFF_RECOVERY" ||
-        readinessResult?.gates?.sncSnaCritical
-          ? 0
-          : 2,
+      kboxCount: kboxTargetCount,
       minRestDays: 1,
       maxAllowedIntensityTier: safeMaxTier,
+      primaryLimiter: directives?.primaryLimiter ?? null,
     },
     days: daysInput,
     lockedEvents,
@@ -2024,10 +2241,108 @@ export function generateWeeklyDraft({
         (g.gap ?? 0) > 0
     );
   const useThresholdArchetypeForZ2 =
-    hasSv2OrFtpGoal || String(modelType).toUpperCase() === "THRESHOLD";
+    directives?.primaryLimiter === "sv2_tte" ||
+    (directives?.primaryLimiter !== "sv1_fatmax" &&
+      (hasSv2OrFtpGoal || String(effectiveModelType).toUpperCase() === "THRESHOLD"));
+
+  // Détermination du placement intra-séance (fresh vs fatigued_kj) selon stimulusPlacement
+  const keySlotRefs = [];
+  for (const ds of solved.days) {
+    for (const ev of ds.events) {
+      if (!ev.locked && (ev.intensityTier ?? 0) >= 2) {
+        keySlotRefs.push({ dayIndex: ds.dayIndex, ev });
+      }
+    }
+  }
+  let mixedFatiguedKeyRef = null;
+  if (directives?.stimulusPlacement === "mixed" && keySlotRefs.length > 0) {
+    const eligibleKeys = keySlotRefs.filter((r) => r.ev.durationMin >= 110);
+    const pool = eligibleKeys.length > 0 ? eligibleKeys : keySlotRefs;
+    mixedFatiguedKeyRef = pool.reduce((best, cur) => {
+      if (!best) return cur;
+      if (cur.ev.durationMin !== best.ev.durationMin) {
+        return cur.ev.durationMin > best.ev.durationMin ? cur : best;
+      }
+      return cur.dayIndex > best.dayIndex ? cur : best;
+    }, null)?.ev;
+  }
+
+  // Greffe équilibrée des quotas holistiques du Cadre d'Entraînement (si présent)
+  if (directives?.holisticQuotas) {
+    const countNoteArchetype = (archId) =>
+      solved.days.reduce(
+        (acc, d) => acc + d.notes.filter((n) => n.archetypeId === archId).length,
+        0
+      );
+    const injectBalancedNotes = (archId, quota, pickCandidate) => {
+      const missing = Math.max(0, quota - countNoteArchetype(archId));
+      for (let i = 0; i < missing; i++) {
+        const candidates = solved.days
+          .filter((d) => !d.notes.some((n) => n.archetypeId === archId))
+          .sort((a, b) => pickCandidate(a, b));
+        const chosen = candidates[0];
+        if (!chosen) break;
+        const hasKey = chosen.events.some((e) => (e.intensityTier ?? 0) >= 2);
+        const hasHiit = chosen.events.some((e) => e.intensityTier === 3);
+        const hasKbox = chosen.events.some((e) => e.isEccentricKbox);
+        if (archId === "ANKLE_THORACIC_MOBILITY") {
+          chosen.notes.push({
+            archetypeId: archId,
+            mode: chosen.maxMinutes >= 90 ? "FULL" : "EXPRESS",
+            reason: "Quota mobilité Cadre d'Entraînement",
+          });
+        } else if (archId === "AUTONOMIC_RECOVERY") {
+          chosen.notes.push({
+            archetypeId: archId,
+            mode: hasHiit ? "post_hiit" : "vagal",
+            hoursSinceStrength: hasKbox ? 2 : 24,
+            reason: "Quota régulation autonome Cadre d'Entraînement",
+          });
+        } else {
+          chosen.notes.push({
+            archetypeId: archId,
+            mode: hasKey ? "pre_comp" : chosen.cogLoad >= 55 ? "cns_decomp" : "focus_lock",
+            reason: "Quota préparation mentale JITAI Cadre d'Entraînement",
+          });
+        }
+      }
+    };
+
+    injectBalancedNotes(
+      "ANKLE_THORACIC_MOBILITY",
+      directives.holisticQuotas.mobilityPerWeek,
+      (a, b) =>
+        a.notes.length - b.notes.length ||
+        (b.events.length > 0 ? 1 : 0) - (a.events.length > 0 ? 1 : 0) ||
+        a.dayIndex - b.dayIndex
+    );
+    injectBalancedNotes(
+      "AUTONOMIC_RECOVERY",
+      directives.holisticQuotas.breathRecoveryPerWeek,
+      (a, b) =>
+        a.notes.length - b.notes.length ||
+        (b.events.some((e) => (e.intensityTier ?? 0) >= 2) ? 1 : 0) -
+          (a.events.some((e) => (e.intensityTier ?? 0) >= 2) ? 1 : 0) ||
+        a.dayIndex - b.dayIndex
+    );
+    injectBalancedNotes(
+      "MENTAL_JITAI",
+      directives.holisticQuotas.mentalPerWeek,
+      (a, b) =>
+        (b.events.some((e) => (e.intensityTier ?? 0) >= 2) ? 1 : 0) -
+          (a.events.some((e) => (e.intensityTier ?? 0) >= 2) ? 1 : 0) ||
+        a.notes.length - b.notes.length ||
+        a.dayIndex - b.dayIndex
+    );
+  }
 
   // Compilation finale via workoutBuilder.js
   const sessions = [];
+  let neuroSprintUsed = false;
+  let fatiguedKjSessionsCount = 0;
+  let freshKeySessionsCount = 0;
+  let kboxPlacedCount = 0;
+
   for (const ds of solved.days) {
     let slotCounter = 0;
     const dayTypMin = resolveDayTypicalMin(normResolvedFp, ds.dayIndex);
@@ -2043,17 +2358,58 @@ export function generateWeeklyDraft({
       }
 
       slotCounter += 1;
-      const archetypeArg =
-        ev.type === "KEY_Z2" && useThresholdArchetypeForZ2
-          ? "THRESHOLD_SV2"
-          : ev.type;
+      let archetypeArg = ev.type;
+      if (ev.type === "KEY_Z2") {
+        archetypeArg = useThresholdArchetypeForZ2 ? "THRESHOLD_SV2" : "TEMPO_SST";
+      } else if (ev.type === "KEY_Z3") {
+        if (directives?.primaryLimiter === "neuromuscular" && !neuroSprintUsed) {
+          archetypeArg = "NEURO_SPRINT";
+          neuroSprintUsed = true;
+        } else {
+          archetypeArg = "VO2MAX_TABATA";
+        }
+      }
+
+      let placementMode = "fresh";
+      if (directives && ev.durationMin >= 110) {
+        if (ev.type === "LONG_Z1") {
+          placementMode =
+            directives.stimulusPlacement === "fatigued_kj" ||
+            directives.stimulusPlacement === "mixed" ||
+            directives.primaryLimiter === "durability_kj"
+              ? "fatigued_kj"
+              : "fresh";
+        } else if ((ev.intensityTier ?? 0) >= 2) {
+          if (directives.stimulusPlacement === "fatigued_kj") {
+            placementMode = "fatigued_kj";
+          } else if (
+            directives.stimulusPlacement === "mixed" &&
+            ev === mixedFatiguedKeyRef
+          ) {
+            placementMode = "fatigued_kj";
+          }
+        }
+      }
+
       const compiled = buildWorkoutFromArchetype(archetypeArg, {
         sport: ev.sport,
         durationMin: ev.durationMin,
         ankleWarning: ankleStop || ankleWarn,
+        placementMode,
+        preloadKjTarget: directives?.preloadKjTarget ?? 2000,
+        effortSignature: directives?.effortSignature ?? "all_round",
         athleteProfile,
         sisterAppUrls,
       });
+
+      if (compiled.transferApplied?.placementMode === "fatigued_kj") {
+        fatiguedKjSessionsCount += 1;
+      } else if ((ev.intensityTier ?? 0) >= 2) {
+        freshKeySessionsCount += 1;
+      }
+      if (ev.isEccentricKbox) {
+        kboxPlacedCount += 1;
+      }
 
       const slotSlug = `${ev.type.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${slotCounter}`;
       const evolutionNote = buildSessionEvolutionNote({
@@ -2063,6 +2419,8 @@ export function generateWeeklyDraft({
         dayTypicalMin: dayTypMin,
         footprint: normResolvedFp,
         trajectoryContext,
+        directives,
+        transferApplied: compiled.transferApplied,
       });
       sessions.push({
         ...compiled,
@@ -2132,18 +2490,47 @@ export function generateWeeklyDraft({
     deltaTss: Math.round(plannedTss - baselineTss),
     objectiveSummary:
       trajectoryContext?.evolutionDelta?.rationale ??
-      `Plan ${modelType} calibré (${plannedHours}h / ${plannedTss} TSS).`,
+      `Plan ${effectiveModelType} calibré (${plannedHours}h / ${plannedTss} TSS).`,
   };
+
+  const blueprintTransfer = directives
+    ? {
+        active: true,
+        stimulusPlacement: directives.stimulusPlacement,
+        preloadKjTarget: directives.preloadKjTarget,
+        effortSignature: directives.effortSignature,
+        primaryLimiter: directives.primaryLimiter,
+        periodizationRhythm: directives.periodizationRhythm,
+        intensityModel: effectiveModelType,
+        volumeStrategy: directives.volumeDirective?.strategy ?? null,
+        fatiguedKjSessionsCount,
+        freshKeySessionsCount,
+        holisticQuotasTarget: directives.holisticQuotas,
+        holisticQuotasPlaced: {
+          kboxPerWeek: kboxPlacedCount,
+          mobilityPerWeek: sessions.filter(
+            (s) => s.archetypeId === "ANKLE_THORACIC_MOBILITY"
+          ).length,
+          breathRecoveryPerWeek: sessions.filter(
+            (s) => s.archetypeId === "AUTONOMIC_RECOVERY"
+          ).length,
+          mentalPerWeek: sessions.filter(
+            (s) => s.archetypeId === "MENTAL_JITAI"
+          ).length,
+        },
+      }
+    : null;
 
   return {
     weekKey: weekIso,
     status: "draft",
-    modelType,
+    modelType: effectiveModelType,
     distributionMode,
     sessions,
     summary: {
       ...solved.summary,
       baselineComparison,
+      blueprintTransfer,
     },
   };
 }

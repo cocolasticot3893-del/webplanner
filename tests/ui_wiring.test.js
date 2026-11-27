@@ -63,6 +63,7 @@ describe("WebPlanner PWA — câblage ESM, Service Worker et sécurité DOM/CSP"
       "./index.html",
       "./styles.css",
       "./app.js",
+      "./goalDiagnostic.js",
       "./plannerEngine.js",
       "./workoutBuilder.js",
       "./geminiCoach.js",
@@ -98,14 +99,14 @@ describe("WebPlanner PWA — câblage ESM, Service Worker et sécurité DOM/CSP"
     assert.equal(manifest.theme_color, "#0C0B0A");
   });
 
-  it("respecte DESIGN.md (PHYSIO_HUD), .design-profile.yaml, sw.js v2 et les IDs Lot C", () => {
+  it("respecte DESIGN.md (PHYSIO_HUD), .design-profile.yaml, sw.js v3 et les IDs Lot C / Lot 3", () => {
     const yaml = readFileSync(join(ROOT_DIR, ".design-profile.yaml"), "utf8");
     assert.ok(yaml.includes('app_archetype: "PHYSIO_HUD"'));
     assert.ok(yaml.includes('accent_override: "#FB7185"'));
     assert.ok(yaml.includes('app_monogram: "WP"'));
 
     const sw = readFileSync(join(ROOT_DIR, "sw.js"), "utf8");
-    assert.ok(sw.includes('const CACHE_NAME = "webplanner-v2"'));
+    assert.ok(sw.includes('const CACHE_NAME = "webplanner-v3"'));
 
     const css = readFileSync(join(ROOT_DIR, "styles.css"), "utf8");
     assert.ok(css.includes("#0C0B0A"));
@@ -119,16 +120,26 @@ describe("WebPlanner PWA — câblage ESM, Service Worker et sécurité DOM/CSP"
       "empty-state-panel",
       "preview-demo-btn",
       "demo-preview-bar",
+      "week-blueprint-banner",
       "week-baseline-comparison",
       "calibrate-avail-btn",
-      "nl-goals-input",
-      "parse-nl-goals-btn",
+      "capacity-diagnosis-panel",
+      "diagnostic-wizard-panel",
+      "blueprint-seed-input",
+      "start-questionnaire-btn",
+      "compile-blueprint-btn",
+      "active-blueprint-panel",
+      "blueprint-version-select",
+      "open-block-review-btn",
+      "delete-blueprint-btn",
+      "blueprint-directives-form",
+      "apply-blueprint-to-week-btn",
       "vault-llm-model-select",
       "vault-llm-autofallback",
       "detect-gemini-models-btn",
       "force-backfill-btn",
     ]) {
-      assert.ok(html.includes(`id="${id}"`), `ID Lot C manquant dans index.html : ${id}`);
+      assert.ok(html.includes(`id="${id}"`), `ID Lot C/3 manquant dans index.html : ${id}`);
     }
   });
 });
