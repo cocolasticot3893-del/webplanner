@@ -341,8 +341,11 @@ export function computeWeeklyNutritionPlan({
             : 1.3;
     const fatG = Math.round(weightKg * fatPerKg);
 
-    const exerciseKcal = Math.round(day.workKj * 1.02);
-    const tdeeKcal = Math.round(weightKg * 31 + exerciseKcal);
+    // BMR (Mifflin-St Jeor simplifié ou repli 24.3 kcal/kg) * facteur NEAT hors sport (1.35) + dépense exercice (1 kJ ≈ 1 kcal)
+    const bmrKcal = weightKg * 24.3;
+    const neatFactor = 1.35;
+    const exerciseKcal = Math.round(Math.max(0, day.workKj));
+    const tdeeKcal = Math.round(bmrKcal * neatFactor + exerciseKcal);
     const targetIntakeKcal = Math.round(carbsG * 4 + proteinG * 4 + fatG * 9);
 
     const waterLiters = round2(

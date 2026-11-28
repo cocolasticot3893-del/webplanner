@@ -394,4 +394,54 @@ describe("nutritionEngine.js — Fuel for the Work Required 24h Pesco-Végétari
       );
     }
   });
+
+  it("calcule un TDEE physiologiquement borné (OFF 2000-2600 kcal, 3000 kJ 4800-5800 kcal) sans double comptage", () => {
+    const plan = computeWeeklyNutritionPlan({
+      weekKey: "2026-W49",
+      todayIso: "2026-12-01",
+      athleteProfile: { weightKg: 70, ftpW: 280 },
+      weeklyDraft: {
+        sessions: [
+          // Lundi OFF (0 kJ)
+          // Mardi prévu ET réalisé (3000 kJ) -> ne doit pas être compté deux fois
+          {
+            date: "2026-12-01",
+            type: "Ride",
+            durationMin: 200,
+            estimatedIf: 0.89,
+            intensityTier: 2,
+          },
+        ],
+      },
+      completedActivities: [
+        {
+          start_date_local: "2026-12-01T08:00:00",
+          type: "Ride",
+          moving_time: 12000,
+          icu_joules: 3000000,
+          icu_training_load: 154,
+        },
+      ],
+    });
+
+    const monOff = plan.days[0];
+    const tue3000 = plan.days[1];
+
+    assert.equal(monOff.workKj, 0);
+    assert.ok(
+      monOff.tdeeKcal >= 2000 && monOff.tdeeKcal <= 2600,
+      `TDEE OFF hors bornes: ${monOff.tdeeKcal}`
+    );
+
+    assert.equal(tue3000.workKj, 3000);
+    assert.ok(
+      tue3000.tdeeKcal >= 4800 && tue3000.tdeeKcal <= 5800,
+      `TDEE 3000 kJ hors bornes: ${tue3000.tdeeKcal}`
+    );
+    assert.ok(tue3000.tdeeKcal < 6200);
+    assert.equal(
+      tue3000.targetIntakeKcal,
+      Math.round(tue3000.carbsG * 4 + tue3000.proteinG * 4 + tue3000.fatG * 9)
+    );
+  });
 });
