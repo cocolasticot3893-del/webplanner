@@ -550,6 +550,51 @@ class TestHorizonPipeline(unittest.TestCase):
         finally:
             con.close()
 
+    def test_build_daily_ewma_series_ignores_nan_activity_fitness_fatigue(self) -> None:
+        from horizon_pipeline import _build_daily_ewma_series
+
+        con = duckdb.connect(":memory:")
+        try:
+            ensure_schema(con)
+            ref_date = date(2026, 11, 28)
+            con.execute(
+                """
+                INSERT INTO activities_history (
+                    id, activity_date, start_date_local, type,
+                    icu_training_load, icu_fitness, icu_fatigue
+                ) VALUES
+                    ('a1', ?, '2026-11-27T08:00:00', 'Ride', 80.0, CAST('NaN' AS DOUBLE), CAST('NaN' AS DOUBLE)),
+                    ('a2', ?, '2026-11-28T08:00:00', 'Ride', 60.0, 50.0, 45.0)
+                """,
+                [date(2026, 11, 27), ref_date],
+            )
+            series, _ = _build_daily_ewma_series(con, ref_date)
+            self.assertEqual(len(series), 2)
+            for point in series:
+                self.assertTrue(np.isfinite(point["ctl"]), f"CTL non fini: {point}")
+                self.assertTrue(np.isfinite(point["atl"]), f"ATL non fini: {point}")
+            self.assertEqual(series[-1]["ctl"], 50.0)
+            self.assertEqual(series[-1]["atl"], 45.0)
+        finally:
+            con.close()
+
+    def test_decoupled_acwr_and_foster_monotony_strain(self) -> None:
+        from horizon_pipeline import _compute_decoupled_acwr_and_foster
+
+        series = [{"tss": 50.0} for _ in range(21)] + [{"tss": 75.0} for _ in range(7)]
+        acwr, mon, strain, alert = _compute_decoupled_acwr_and_foster(series)
+        self.assertEqual(acwr, 1.5)
+        self.assertEqual(mon, 10.0)
+        self.assertEqual(strain, 5250.0)
+        self.assertTrue(alert)
+
+        zero_series = [{"tss": 0.0} for _ in range(7)]
+        acwr0, mon0, strain0, alert0 = _compute_decoupled_acwr_and_foster(zero_series)
+        self.assertEqual(acwr0, 0.0)
+        self.assertEqual(mon0, 0.0)
+        self.assertEqual(strain0, 0.0)
+        self.assertFalse(alert0)
+
 
 if __name__ == "__main__":
     unittest.main()

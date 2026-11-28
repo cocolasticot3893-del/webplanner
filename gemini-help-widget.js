@@ -209,6 +209,19 @@
 
   function formatInline(str) {
     return str
+      .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, function (_m, label, rawUrl) {
+        var cleanUrl = String(rawUrl || "").trim();
+        if (/^https?:\/\//i.test(cleanUrl)) {
+          return (
+            '<a href="' +
+            cleanUrl +
+            '" target="_blank" rel="noopener noreferrer">' +
+            label +
+            "</a>"
+          );
+        }
+        return label;
+      })
       .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
       .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
   }

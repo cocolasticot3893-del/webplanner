@@ -324,15 +324,24 @@ export function createOutbox({
     }
 
     const externalId = payload.external_id.trim();
+    const nowIso = new Date().toISOString();
     const existing = await getEntry(externalId);
     if (existing) {
-      return existing;
+      const updated = {
+        ...existing,
+        payload: structuredClone(payload),
+        updatedAt: nowIso,
+        attempts: 0,
+        lastError: null,
+      };
+      return putEntry(updated);
     }
 
     const entry = {
       external_id: externalId,
       payload: structuredClone(payload),
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
       attempts: 0,
       lastError: null,
     };

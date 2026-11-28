@@ -711,3 +711,141 @@ describe("geminiCoach.js — auto-switch gemini-4-hydrogen et traducteur d'objec
     );
   });
 });
+
+describe("Lot 1 durcissement — unicité bi-quotidien, outbox, idempotence partielle & XSS Markdown", () => {
+  it("garantit l'unicité des external_id en bi-quotidien de même type sans slot", () => {
+    const diff = computeCalendarDiff(
+      [
+        { date: "2026-11-30", type: "Ride", name: "Matin Z1", durationMin: 60 },
+        { date: "2026-11-30", type: "Ride", name: "Soir Z1", durationMin: 45 },
+      ],
+      []
+    );
+    assert.equal(diff.toUpsert.length, 2);
+    assert.notEqual(diff.toUpsert[0].external_id, diff.toUpsert[1].external_id);
+
+    const dupSlotDiff = computeCalendarDiff(
+      [
+        { date: "2026-11-30", slot: "ride", type: "Ride", name: "Matin", durationMin: 60 },
+        { date: "2026-11-30", slot: "ride", type: "Ride", name: "Soir", durationMin: 45 },
+      ],
+      []
+    );
+    assert.equal(dupSlotDiff.toUpsert.length, 2);
+    assert.notEqual(dupSlotDiff.toUpsert[0].external_id, dupSlotDiff.toUpsert[1].external_id);
+  });
+
+  it("met à jour le payload, updatedAt et réinitialise attempts lors d'un ré-enfilage outbox", async () => {
+    const outbox = createOutbox({
+      dbName: "test_outbox_lot1",
+      fallbackKey: "test_outbox_lot1_fb",
+      indexedDBImpl: null,
+    });
+    await outbox.clearOutbox();
+
+    const first = await outbox.enqueueOutbox({
+      external_id: "webplanner:batch:2026-W49",
+      toUpsert: [{ name: "v1" }],
+      toDelete: [],
+    });
+    await outbox.flushOutbox(async () => {
+      throw new Error("offline");
+    });
+    const afterFail = (await outbox.listOutbox())[0];
+    assert.equal(afterFail.attempts, 1);
+    assert.ok(afterFail.lastError);
+
+    const updated = await outbox.enqueueOutbox({
+      external_id: "webplanner:batch:2026-W49",
+      toUpsert: [{ name: "v2" }],
+      toDelete: [],
+    });
+    assert.equal(updated.payload.toUpsert[0].name, "v2");
+    assert.equal(updated.attempts, 0);
+    assert.equal(updated.lastError, null);
+    assert.ok(typeof updated.updatedAt === "string" && updated.updatedAt.length > 0);
+    assert.equal(updated.createdAt, first.createdAt);
+    assert.equal(await outbox.countOutbox(), 1);
+  });
+
+  it("traite DELETE 404 comme succès et n'enfile que les opérations non confirmées sur échec partiel", async () => {
+    const outbox = createOutbox({
+      dbName: "test_outbox_partial_lot1",
+      fallbackKey: "test_outbox_partial_lot1_fb",
+      indexedDBImpl: null,
+    });
+    await outbox.clearOutbox();
+
+    let postCalls = 0;
+    const deleteCalls = [];
+    const fetchMock = async (url, init = {}) => {
+      const method = init.method || "GET";
+      if (method === "POST" && String(url).includes("/events/bulk")) {
+        postCalls += 1;
+        return new Response(JSON.stringify([{ id: 901 }]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (method === "DELETE") {
+        deleteCalls.push(String(url));
+        if (String(url).endsWith("/101")) {
+          return new Response("Not found", { status: 404 });
+        }
+        throw new Error("network down");
+      }
+      return new Response("[]", { status: 200 });
+    };
+
+    const res = await pushWeeklyDraftToIntervals({
+      athleteId: "0",
+      apiKey: "test_key",
+      weekKey: "2026-W49",
+      outbox,
+      fetchImpl: fetchMock,
+      maxRetries: 0,
+      draftItems: [
+        { date: "2026-12-01", slot: "am", type: "Ride", name: "Nouvelle", durationMin: 60 },
+      ],
+      existingRemoteEvents: [
+        { id: 101, external_id: "webplanner:2026-12-02:old1" },
+        { id: 102, external_id: "webplanner:2026-12-03:old2" },
+      ],
+    });
+
+    assert.equal(postCalls, 1);
+    assert.equal(deleteCalls.length, 2);
+    assert.equal(res.ok, false);
+    assert.equal(res.queuedOffline, true);
+    assert.deepEqual(res.outboxEntry.payload.toUpsert, []);
+    assert.deepEqual(res.outboxEntry.payload.toDelete, [
+      { id: 102, external_id: "webplanner:2026-12-03:old2" },
+    ]);
+  });
+
+  it("rejette les liens Markdown javascript:/data: et autorise uniquement http(s) dans gemini-help-widget.js", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const vm = await import("node:vm");
+    const src = fs.readFileSync(
+      path.resolve(process.cwd(), "gemini-help-widget.js"),
+      "utf8"
+    );
+    const startIdx = src.indexOf("function escapeHtml(");
+    const endIdx = src.indexOf("function redactSecret(");
+    assert.ok(startIdx > 0 && endIdx > startIdx);
+    const snippet = `${src.slice(startIdx, endIdx)}\nthis.renderSafeMarkdown = renderSafeMarkdown;`;
+    const ctx = {};
+    vm.runInNewContext(snippet, ctx);
+
+    const xssHtml = ctx.renderSafeMarkdown("[Cliquez](javascript:alert(1)) et [Data](data:text/html,hi)");
+    assert.equal(xssHtml.includes("javascript:"), false);
+    assert.equal(xssHtml.includes("data:text/html"), false);
+    assert.equal(xssHtml.includes("<a "), false);
+    assert.ok(xssHtml.includes("Cliquez"));
+
+    const safeHtml = ctx.renderSafeMarkdown("[Intervals](https://intervals.icu)");
+    assert.ok(safeHtml.includes('<a href="https://intervals.icu" target="_blank" rel="noopener noreferrer">Intervals</a>'));
+  });
+});
+

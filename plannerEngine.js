@@ -292,11 +292,11 @@ export function computeMultidimensionalReadiness({
   const cogZRaw = finiteOrNull(today.CognitiveZ);
   const uCogZ = cogZRaw !== null ? phiTransfer(clip(cogZRaw, -3, 3)) : null;
 
-  const pvtVal = finiteOrNull(today.PvtMedian);
+  const pvtVal = finiteOrNull(today.PvtMedian ?? today.pvtMedianMs);
   const pvtZObj = computeRobustZScore(pvtVal, "PvtMedian", baselineStats60d);
   const uPvt = pvtZObj ? phiTransfer(pvtZObj.z) : null;
 
-  const lapsesVal = finiteOrNull(today.PvtLapses);
+  const lapsesVal = finiteOrNull(today.PvtLapses ?? today.pvtLapses);
   const lapsesZObj = computeRobustZScore(lapsesVal, "PvtLapses", baselineStats60d);
   const uLapses =
     lapsesZObj && lapsesVal !== null
@@ -309,10 +309,11 @@ export function computeMultidimensionalReadiness({
 
   const hgLeft = finiteOrNull(today.HandgripGauche);
   const hgRight = finiteOrNull(today.HandgripDroit);
+  const hgDirect = finiteOrNull(today.handgripMax ?? today.HandgripMean);
   const hgMean =
     hgLeft !== null && hgRight !== null
       ? (hgLeft + hgRight) / 2
-      : hgLeft ?? hgRight;
+      : hgLeft ?? hgRight ?? hgDirect;
   const hgAsymPct =
     hgLeft !== null && hgRight !== null && Math.max(hgLeft, hgRight) > 0
       ? (Math.abs(hgLeft - hgRight) / Math.max(hgLeft, hgRight)) * 100
@@ -754,6 +755,73 @@ function checkWeeklySafetyProjection(ctl0, atl0, weeklyTss) {
     atlEnd: atl,
     maxAcwr: Math.round(maxAcwr * 1000) / 1000,
     minTsbRatio: Math.round(minTsbRatio * 1000) / 1000,
+  };
+}
+
+/**
+ * Calcule l'ACWR découplé : moyenne quotidienne J-6..J0 divisée par moyenne J-27..J-7
+ * (plancher de sécurité 20 pour éviter toute explosion sur faible charge chronique).
+ * @param {Array<number>} dailyLoads
+ */
+export function computeDecoupledAcwr(dailyLoads = []) {
+  const clean = (Array.isArray(dailyLoads) ? dailyLoads : []).map((v) => {
+    const n = finiteOrNull(v);
+    return n !== null && n > 0 ? n : 0;
+  });
+  if (clean.length === 0) {
+    return { acuteAvg: 0, chronicAvg: 0, acwrDecoupled: 0 };
+  }
+  const acuteSlice = clean.slice(-7);
+  const chronicSlice = clean.length > 7 ? clean.slice(-28, -7) : [];
+  const acuteAvg =
+    acuteSlice.reduce((s, v) => s + v, 0) / Math.max(1, acuteSlice.length);
+  const chronicAvg =
+    chronicSlice.length > 0
+      ? chronicSlice.reduce((s, v) => s + v, 0) / chronicSlice.length
+      : 0;
+  const denom = Math.max(chronicAvg, 20);
+  const acwrDecoupled = Math.round((acuteAvg / denom) * 1000) / 1000;
+  return {
+    acuteAvg: Math.round(acuteAvg * 100) / 100,
+    chronicAvg: Math.round(chronicAvg * 100) / 100,
+    acwrDecoupled,
+  };
+}
+
+/**
+ * Calcule la Monotonie (mu / sigma) et le Strain (charge_7j * monotonie) de Foster sur 7 jours.
+ * Borne proprement la monotonie à 10.0 lorsque sigma -> 0 sur charge non nulle.
+ * @param {Array<number>} dailyLoads7d
+ */
+export function computeFosterMonotonyStrain(dailyLoads7d = []) {
+  const arr = (Array.isArray(dailyLoads7d) ? dailyLoads7d : [])
+    .slice(-7)
+    .map((v) => {
+      const n = finiteOrNull(v);
+      return n !== null && n > 0 ? n : 0;
+    });
+  while (arr.length < 7) arr.unshift(0);
+
+  const weeklyLoad = arr.reduce((s, v) => s + v, 0);
+  const mean = weeklyLoad / 7;
+  if (weeklyLoad <= 0) {
+    return {
+      weeklyLoad: 0,
+      fosterMonotony: 0,
+      fosterStrain: 0,
+      monotonyAlert: false,
+    };
+  }
+  const variance = arr.reduce((s, v) => s + (v - mean) * (v - mean), 0) / 7;
+  const std = Math.sqrt(Math.max(0, variance));
+  const rawMonotony = std < 1e-6 ? 10.0 : clip(mean / std, 0, 10.0);
+  const fosterMonotony = Math.round(rawMonotony * 100) / 100;
+  const fosterStrain = Math.round(weeklyLoad * fosterMonotony);
+  return {
+    weeklyLoad: Math.round(weeklyLoad),
+    fosterMonotony,
+    fosterStrain,
+    monotonyAlert: fosterMonotony > 2.0,
   };
 }
 
@@ -1634,6 +1702,9 @@ export function allocateWeeklyPlan(input) {
   let longDayIdx = -1;
   let placedKbox = 0;
 
+  const lockedConflicts = [];
+  const decisionLog = [];
+
   for (const ev of Array.isArray(lockedEvents) ? lockedEvents : []) {
     if (!ev || typeof ev !== "object") continue;
     const ds = dayState[ev.dayIndex];
@@ -1641,12 +1712,80 @@ export function allocateWeeklyPlan(input) {
     const evDur = clip(Math.round(finiteOrNull(ev.durationMin) ?? 0), 0, 1440);
     const evTss = Math.max(0, finiteOrNull(ev.tss) ?? 0);
     const evHour = clip(Math.round(finiteOrNull(ev.startHour) ?? ds.startHour), 0, 23);
-    ds.events.push({ ...ev, durationMin: evDur, tss: evTss, startHour: evHour, locked: true });
+    const evMinute = clip(
+      Math.round(finiteOrNull(ev.startMinute) ?? ds.startMinute ?? 0),
+      0,
+      59
+    );
+    const h = absHour(ev.dayIndex, evHour, evMinute);
+
+    if ((finiteOrNull(ev.intensityTier) ?? 0) >= 2) {
+      for (const kh of keyHours) {
+        const gap = Math.abs(h - kh);
+        if (gap < 48) {
+          lockedConflicts.push({
+            rule: "KEY_48H",
+            dayIndex: ev.dayIndex,
+            dateISO: ds.dateISO ?? null,
+            hoursGap: Math.round(gap * 100) / 100,
+            reason: `Séance clé verrouillée à ${Math.round(gap * 10) / 10}h d'une autre séance clé (< 48h).`,
+          });
+        }
+      }
+    }
+    if (ev.intensityTier === 3) {
+      for (const kb of kboxHours) {
+        const gap = Math.abs(h - kb);
+        if (gap < 36) {
+          lockedConflicts.push({
+            rule: "KBOX_SV2_36H",
+            dayIndex: ev.dayIndex,
+            dateISO: ds.dateISO ?? null,
+            hoursGap: Math.round(gap * 100) / 100,
+            reason: `Séance SV2+ verrouillée à ${Math.round(gap * 10) / 10}h d'une séance kBox (< 36h).`,
+          });
+        }
+      }
+    }
+    if (ev.isEccentricKbox) {
+      for (const t3 of tier3Hours) {
+        const gap = Math.abs(h - t3);
+        if (gap < 36) {
+          lockedConflicts.push({
+            rule: "KBOX_SV2_36H",
+            dayIndex: ev.dayIndex,
+            dateISO: ds.dateISO ?? null,
+            hoursGap: Math.round(gap * 100) / 100,
+            reason: `Séance kBox verrouillée à ${Math.round(gap * 10) / 10}h d'une séance SV2+ (< 36h).`,
+          });
+        }
+      }
+      for (const kb of kboxHours) {
+        const gap = Math.abs(h - kb);
+        if (gap < 48) {
+          lockedConflicts.push({
+            rule: "KBOX_48H",
+            dayIndex: ev.dayIndex,
+            dateISO: ds.dateISO ?? null,
+            hoursGap: Math.round(gap * 100) / 100,
+            reason: `Séance kBox verrouillée à ${Math.round(gap * 10) / 10}h d'une autre kBox (< 48h).`,
+          });
+        }
+      }
+    }
+
+    ds.events.push({
+      ...ev,
+      durationMin: evDur,
+      tss: evTss,
+      startHour: evHour,
+      startMinute: evMinute,
+      locked: true,
+    });
     ds.remMinutes = Math.max(0, ds.remMinutes - evDur);
     ds.tssUsed += evTss;
     tssRem -= evTss;
     durRem -= evDur;
-    const h = absHour(ev.dayIndex, evHour);
     if ((finiteOrNull(ev.intensityTier) ?? 0) >= 2) keyHours.push(h);
     if (ev.intensityTier === 3) tier3Hours.push(h);
     if (ev.isEccentricKbox) {
@@ -1657,6 +1796,13 @@ export function allocateWeeklyPlan(input) {
       hasLongRide = true;
       longDayIdx = ev.dayIndex;
     }
+    decisionLog.push({
+      dayIndex: ev.dayIndex,
+      dateISO: ds.dateISO ?? null,
+      type: ev.type ?? "LOCKED",
+      action: "locked_preserved",
+      reason: "Séance verrouillée préservée sans déplacement.",
+    });
   }
 
   const ctl0 = Math.max(0, finiteOrNull(priorContext.ctl0) ?? 50);
@@ -1666,59 +1812,7 @@ export function allocateWeeklyPlan(input) {
       ds.allowedSports.has(sp)
     ) ?? null;
 
-  // Étape 1 : Sortie Longue Z1
-  if (!hasLongRide && durRem >= 75) {
-    let bestDay = null;
-    let bestScore = -Infinity;
-    for (const ds of dayState) {
-      const sp = pickEnduranceSport(ds);
-      if (!sp || ds.remMinutes < 75) continue;
-      const isWeekend = ds.dayIndex === 5 || ds.dayIndex === 6 ? 1 : 0;
-      const dayTyp = resolveDayTypicalMin(normFp, ds.dayIndex);
-      const score =
-        ds.remMinutes +
-        45 * isWeekend +
-        5 * (ds.dayIndex === 6 ? 1 : 0) +
-        (dayTyp !== null ? 0.25 * dayTyp : 0) -
-        0.5 * ds.cogLoad;
-      if (score > bestScore) {
-        bestScore = score;
-        bestDay = { ds, sp };
-      }
-    }
-    if (bestDay) {
-      const { ds, sp } = bestDay;
-      const fpLongMin =
-        normFp?.typicalLongSessionMin ??
-        (normFp?.weeklyHoursAvg && normFp.weeklyHoursAvg >= 15
-          ? Math.round(normFp.weeklyHoursAvg * 11)
-          : null);
-      const longCap = Math.max(210, Math.round((fpLongMin ?? 180) * 1.1));
-      const rawLongTarget = Math.max(
-        90,
-        Math.min(longCap, Math.round(0.32 * safeDurTarget))
-      );
-      const dur = Math.round(Math.min(ds.remMinutes, rawLongTarget));
-      const tss = Math.round((dur / 60) * 100 * 0.66 * 0.66);
-      ds.events.push({
-        type: "LONG_Z1",
-        sport: sp,
-        intensityTier: 1,
-        durationMin: dur,
-        tss,
-        startHour: ds.startHour,
-        startMinute: ds.startMinute,
-        locked: false,
-      });
-      ds.remMinutes -= dur;
-      ds.tssUsed += tss;
-      tssRem -= tss;
-      durRem -= dur;
-      longDayIdx = ds.dayIndex;
-    }
-  }
-
-  // Étape 2 : Séances Clés (plafonnées si maxAllowedIntensityTier < 3)
+  // Préparation des cibles du squelette (Sortie Longue + Séances Clés + kBox)
   const maxTier = safeMaxTier;
   const availCardioDays = dayState.filter(
     (ds) => pickEnduranceSport(ds) && ds.maxMinutes >= 30
@@ -1751,36 +1845,23 @@ export function allocateWeeklyPlan(input) {
     targetZ3 = Math.max(1, targetZ3);
     targetZ2 = maxTier >= 2 ? Math.max(0, totalKeysTarget - targetZ3) : 0;
   }
-  const lockedZ3 = lockedEvents.filter((e) => e.intensityTier === 3).length;
-  const lockedZ2 = lockedEvents.filter((e) => e.intensityTier === 2).length;
+  const lockedZ3 = (Array.isArray(lockedEvents) ? lockedEvents : []).filter(
+    (e) => e && e.intensityTier === 3
+  ).length;
+  const lockedZ2 = (Array.isArray(lockedEvents) ? lockedEvents : []).filter(
+    (e) => e && e.intensityTier === 2
+  ).length;
   const nZ3 = Math.max(0, targetZ3 - lockedZ3);
   const nZ2 = Math.max(0, targetZ2 - lockedZ2);
   const keyQueue = [
-    ...Array(nZ3).fill({ tier: 3, ifVal: 0.88, durNom: 60, type: "KEY_Z3" }),
-    ...Array(nZ2).fill({ tier: 2, ifVal: 0.80, durNom: 65, type: "KEY_Z2" }),
+    ...Array(nZ3).fill({ kind: "KEY", tier: 3, ifVal: 0.88, durNom: 60, type: "KEY_Z3" }),
+    ...Array(nZ2).fill({ kind: "KEY", tier: 2, ifVal: 0.80, durNom: 65, type: "KEY_Z2" }),
   ];
 
   const kboxWanted = Math.max(0, safeKboxCount - placedKbox);
-  const countFeasibleKboxSlots = (candidateTier3Hours, usedDay, usedDur) => {
-    const validHours = [];
-    for (const o of dayState) {
-      if (
-        !o.allowedSports.has("WeightTraining") ||
-        !o.availableEquipment.has("kbox")
-      ) {
-        continue;
-      }
-      const remAfter = o === usedDay ? o.remMinutes - usedDur : o.remMinutes;
-      if (remAfter < 40) continue;
-      const oh = absHour(o.dayIndex, o.startHour);
-      if (candidateTier3Hours.some((t3) => Math.abs(oh - t3) < 36)) continue;
-      if (kboxHours.some((kb) => Math.abs(oh - kb) < 48)) continue;
-      if (validHours.every((vh) => Math.abs(oh - vh) >= 48)) validHours.push(oh);
-    }
-    return validHours.length;
-  };
+  const needLong = !hasLongRide && durRem >= 75;
 
-  const resolveKeyPlan = (tpl, ds) => {
+  const resolveKeyPlan = (tpl, ds, remMin) => {
     const dayTyp = resolveDayTypicalMin(normFp, ds.dayIndex);
     const midweekTyp = normFp?.typicalMidweekSessionMin ?? null;
     const impliedMidweek =
@@ -1795,9 +1876,9 @@ export function allocateWeeklyPlan(input) {
       ? (dayTyp ?? midweekTyp ?? impliedMidweek ?? tpl.durNom)
       : tpl.durNom;
     const dur = Math.min(
-      ds.remMinutes,
+      remMin,
       Math.max(
-        Math.min(tpl.durNom, ds.remMinutes),
+        Math.min(tpl.durNom, remMin),
         clip(Math.round(targetDur), tpl.durNom, 240)
       )
     );
@@ -1813,115 +1894,339 @@ export function allocateWeeklyPlan(input) {
     return { dur, tss };
   };
 
-  for (const tpl of keyQueue) {
-    if (tssRem < 35) break;
-    let bestDay = null;
-    let bestScore = -Infinity;
-    for (const ds of dayState) {
-      const sp = pickEnduranceSport(ds);
-      if (!sp || ds.remMinutes < 45) continue;
-      const h = absHour(ds.dayIndex, ds.startHour, ds.startMinute);
-      const { dur: durEst, tss: tssEst } = resolveKeyPlan(tpl, ds);
-      if (ds.tssUsed + tssEst > dailyTssCap) continue;
-      if (keyHours.some((kh) => Math.abs(h - kh) < 48)) continue;
-      if (tpl.tier === 3 && kboxHours.some((kb) => Math.abs(h - kb) < 36)) continue;
+  // Étapes 1-3 unifiées : recherche combinatoire exacte par backtracking borné sur 7 jours
+  const skeletonItems = [
+    ...(needLong ? [{ kind: "LONG", type: "LONG_Z1" }] : []),
+    ...keyQueue,
+    ...Array.from({ length: kboxWanted }, () => ({ kind: "KBOX", type: "KBOX_STRENGTH" })),
+  ];
 
-      const minKeyGap = keyHours.length
-        ? Math.min(72, ...keyHours.map((kh) => Math.abs(h - kh)))
-        : 72;
-      const kboxShortagePenalty =
-        kboxWanted > 0 &&
-        tpl.tier === 3 &&
-        countFeasibleKboxSlots([...tier3Hours, h], ds, durEst) < kboxWanted
-          ? 120
+  const initRemMin = dayState.map((d) => d.remMinutes);
+  const initTssUsed = dayState.map((d) => d.tssUsed);
+  const initEventCount = dayState.map((d) => d.events.length);
+  const initFreeDays = initEventCount.filter((c) => c === 0).length;
+
+  let bestSol = {
+    restDeficit: Math.max(0, minRestDays - initFreeDays),
+    kboxCount: 0,
+    keyCount: 0,
+    longCount: 0,
+    score: -Infinity,
+    placements: [],
+  };
+
+  const isBetterSol = (cand, best) => {
+    if (cand.restDeficit !== best.restDeficit) return cand.restDeficit < best.restDeficit;
+    if (cand.keyCount !== best.keyCount) return cand.keyCount > best.keyCount;
+    if (cand.longCount !== best.longCount) return cand.longCount > best.longCount;
+    if (cand.kboxCount !== best.kboxCount) return cand.kboxCount > best.kboxCount;
+    return cand.score > best.score;
+  };
+
+  const MAX_BT_NODES = 15000;
+  let btNodes = 0;
+
+  const remMinArr = [...initRemMin];
+  const tssUsedArr = [...initTssUsed];
+  const eventCountArr = [...initEventCount];
+  const btKeyHours = [...keyHours];
+  const btTier3Hours = [...tier3Hours];
+  const btKboxHours = [...kboxHours];
+  const curPlacements = [];
+
+  function backtrack(
+    idx,
+    curTssRem,
+    curLongIdx,
+    freeDaysNow,
+    kboxCnt,
+    keyCnt,
+    longCnt,
+    scoreAcc,
+    lastDayByType
+  ) {
+    if (++btNodes > MAX_BT_NODES) return;
+
+    const restDeficit = Math.max(0, minRestDays - freeDaysNow);
+    if (restDeficit > bestSol.restDeficit) return;
+
+    if (idx >= skeletonItems.length) {
+      const cand = {
+        restDeficit,
+        kboxCount: kboxCnt,
+        keyCount: keyCnt,
+        longCount: longCnt,
+        score: scoreAcc,
+        placements: curPlacements.slice(),
+      };
+      if (isBetterSol(cand, bestSol)) {
+        bestSol = cand;
+      }
+      return;
+    }
+
+    const item = skeletonItems[idx];
+    const minDayStart =
+      idx > 0 && skeletonItems[idx - 1].type === item.type
+        ? (lastDayByType[item.type] ?? -1) + 1
+        : 0;
+
+    // 1. Essayer de placer l'item sur chaque jour admissible
+    for (let dIdx = minDayStart; dIdx < dayState.length; dIdx++) {
+      const ds = dayState[dIdx];
+      const willConsumeFreeDay = eventCountArr[dIdx] === 0 ? 1 : 0;
+      const nextFreeDays = freeDaysNow - willConsumeFreeDay;
+      if (Math.max(0, minRestDays - nextFreeDays) > bestSol.restDeficit) {
+        continue;
+      }
+
+      if (item.kind === "LONG") {
+        const sp = pickEnduranceSport(ds);
+        if (!sp || remMinArr[dIdx] < 75) continue;
+        const fpLongMin =
+          normFp?.typicalLongSessionMin ??
+          (normFp?.weeklyHoursAvg && normFp.weeklyHoursAvg >= 15
+            ? Math.round(normFp.weeklyHoursAvg * 11)
+            : null);
+        const longCap = Math.max(210, Math.round((fpLongMin ?? 180) * 1.1));
+        const rawLongTarget = Math.max(
+          90,
+          Math.min(longCap, Math.round(0.32 * safeDurTarget))
+        );
+        const dur = Math.round(Math.min(remMinArr[dIdx], rawLongTarget));
+        const tss = Math.round((dur / 60) * 100 * 0.66 * 0.66);
+        const isWeekend = ds.dayIndex === 5 || ds.dayIndex === 6 ? 1 : 0;
+        const dayTyp = resolveDayTypicalMin(normFp, ds.dayIndex);
+        const sScore =
+          remMinArr[dIdx] +
+          45 * isWeekend +
+          5 * (ds.dayIndex === 6 ? 1 : 0) +
+          (dayTyp !== null ? 0.25 * dayTyp : 0) -
+          0.5 * ds.cogLoad;
+
+        remMinArr[dIdx] -= dur;
+        tssUsedArr[dIdx] += tss;
+        eventCountArr[dIdx] += 1;
+        curPlacements.push({ kind: "LONG", dIdx, sp, dur, tss, score: sScore });
+        backtrack(
+          idx + 1,
+          curTssRem - tss,
+          ds.dayIndex,
+          nextFreeDays,
+          kboxCnt,
+          keyCnt,
+          longCnt + 1,
+          scoreAcc + sScore,
+          { ...lastDayByType, [item.type]: dIdx }
+        );
+        curPlacements.pop();
+        eventCountArr[dIdx] -= 1;
+        tssUsedArr[dIdx] -= tss;
+        remMinArr[dIdx] += dur;
+      } else if (item.kind === "KEY") {
+        if (curTssRem < 35) continue;
+        const sp = pickEnduranceSport(ds);
+        if (!sp || remMinArr[dIdx] < 45) continue;
+        const h = absHour(ds.dayIndex, ds.startHour, ds.startMinute);
+        const { dur, tss } = resolveKeyPlan(item, ds, remMinArr[dIdx]);
+        if (tssUsedArr[dIdx] + tss > dailyTssCap) continue;
+        if (btKeyHours.some((kh) => Math.abs(h - kh) < 48)) continue;
+        if (item.tier === 3 && btKboxHours.some((kb) => Math.abs(h - kb) < 36)) continue;
+
+        const minKeyGap = btKeyHours.length
+          ? Math.min(72, ...btKeyHours.map((kh) => Math.abs(h - kh)))
+          : 72;
+        const deepWorkPenalty =
+          (ds.isHeavyDeepWork ? 140 : 0) + 2.5 * ds.cognitiveHours;
+        const sScore =
+          2.0 * minKeyGap -
+          (ds.dayIndex === curLongIdx ? 45 : 0) -
+          (ds.dayIndex === curLongIdx - 1 ? 45 : 0) -
+          0.4 * ds.cogLoad -
+          deepWorkPenalty +
+          20 * (remMinArr[dIdx] / Math.max(1, ds.maxMinutes));
+
+        remMinArr[dIdx] -= dur;
+        tssUsedArr[dIdx] += tss;
+        eventCountArr[dIdx] += 1;
+        btKeyHours.push(h);
+        if (item.tier === 3) btTier3Hours.push(h);
+        curPlacements.push({
+          kind: "KEY",
+          dIdx,
+          sp,
+          tier: item.tier,
+          type: item.type,
+          dur,
+          tss,
+          h,
+          score: sScore,
+        });
+        backtrack(
+          idx + 1,
+          curTssRem - tss,
+          curLongIdx,
+          nextFreeDays,
+          kboxCnt,
+          keyCnt + 1,
+          longCnt,
+          scoreAcc + sScore,
+          { ...lastDayByType, [item.type]: dIdx }
+        );
+        curPlacements.pop();
+        if (item.tier === 3) btTier3Hours.pop();
+        btKeyHours.pop();
+        eventCountArr[dIdx] -= 1;
+        tssUsedArr[dIdx] -= tss;
+        remMinArr[dIdx] += dur;
+      } else if (item.kind === "KBOX") {
+        if (
+          !ds.allowedSports.has("WeightTraining") ||
+          !ds.availableEquipment.has("kbox")
+        ) {
+          continue;
+        }
+        if (remMinArr[dIdx] < 40) continue;
+        const h = absHour(ds.dayIndex, ds.startHour, ds.startMinute);
+        if (btTier3Hours.some((t3) => Math.abs(h - t3) < 36)) continue;
+        if (btKboxHours.some((kb) => Math.abs(h - kb) < 48)) continue;
+
+        const minT3Gap = btTier3Hours.length
+          ? Math.min(...btTier3Hours.map((t3) => Math.abs(h - t3)))
+          : 72;
+        const isPostKeyDay = btKeyHours.some((kh) => h - kh >= 18 && h - kh <= 30)
+          ? 1
           : 0;
-      const deepWorkPenalty =
-        (ds.isHeavyDeepWork ? 140 : 0) + 2.5 * ds.cognitiveHours;
-      const score =
-        2.0 * minKeyGap -
-        (ds.dayIndex === longDayIdx ? 45 : 0) -
-        (ds.dayIndex === longDayIdx - 1 ? 45 : 0) -
-        0.4 * ds.cogLoad -
-        deepWorkPenalty +
-        20 * (ds.remMinutes / Math.max(1, ds.maxMinutes)) -
-        kboxShortagePenalty;
-      if (score > bestScore) {
-        bestScore = score;
-        bestDay = { ds, sp, h, dur: durEst, tss: tssEst };
+        const sScore =
+          1.5 * minT3Gap +
+          15 * isPostKeyDay -
+          (ds.dayIndex === curLongIdx - 1 ? 20 : 0) -
+          0.2 * ds.cogLoad;
+        const dur = Math.min(45, remMinArr[dIdx]);
+        const tss = 33;
+
+        remMinArr[dIdx] -= dur;
+        tssUsedArr[dIdx] += tss;
+        eventCountArr[dIdx] += 1;
+        btKboxHours.push(h);
+        curPlacements.push({ kind: "KBOX", dIdx, dur, tss, h, score: sScore });
+        backtrack(
+          idx + 1,
+          curTssRem - tss,
+          curLongIdx,
+          nextFreeDays,
+          kboxCnt + 1,
+          keyCnt,
+          longCnt,
+          scoreAcc + sScore,
+          { ...lastDayByType, [item.type]: dIdx }
+        );
+        curPlacements.pop();
+        btKboxHours.pop();
+        eventCountArr[dIdx] -= 1;
+        tssUsedArr[dIdx] -= tss;
+        remMinArr[dIdx] += dur;
       }
     }
-    if (bestDay) {
-      const { ds, sp, h, dur, tss } = bestDay;
+
+    // 2. Branche « ne pas placer cet item » (compromis si sur-contrainte)
+    backtrack(
+      idx + 1,
+      curTssRem,
+      curLongIdx,
+      freeDaysNow,
+      kboxCnt,
+      keyCnt,
+      longCnt,
+      scoreAcc,
+      lastDayByType
+    );
+  }
+
+  backtrack(0, tssRem, longDayIdx, initFreeDays, 0, 0, 0, 0, {});
+
+  // Application du meilleur squelette trouvé sur dayState
+  let placedKeysBySolver = 0;
+  let placedKboxBySolver = 0;
+  for (const p of bestSol.placements) {
+    const ds = dayState[p.dIdx];
+    if (p.kind === "LONG") {
       ds.events.push({
-        type: tpl.type,
-        sport: sp,
-        intensityTier: tpl.tier,
-        durationMin: dur,
-        tss,
+        type: "LONG_Z1",
+        sport: p.sp,
+        intensityTier: 1,
+        durationMin: p.dur,
+        tss: p.tss,
         startHour: ds.startHour,
         startMinute: ds.startMinute,
         locked: false,
       });
-      ds.remMinutes -= dur;
-      ds.tssUsed += tss;
-      tssRem -= tss;
-      durRem -= dur;
-      keyHours.push(h);
-      if (tpl.tier === 3) tier3Hours.push(h);
-    }
-  }
-
-  // Étape 3 : Renforcement Excentrique kBox (>= 36h de tier 3, >= 48h entre kBox)
-  for (let k = 0; k < kboxWanted; k++) {
-    let bestDay = null;
-    let bestScore = -Infinity;
-    for (const ds of dayState) {
-      if (
-        !ds.allowedSports.has("WeightTraining") ||
-        !ds.availableEquipment.has("kbox")
-      ) {
-        continue;
-      }
-      if (ds.remMinutes < 40) continue;
-      const h = absHour(ds.dayIndex, ds.startHour);
-      if (tier3Hours.some((t3) => Math.abs(h - t3) < 36)) continue;
-      if (kboxHours.some((kb) => Math.abs(h - kb) < 48)) continue;
-      const minT3Gap = tier3Hours.length
-        ? Math.min(...tier3Hours.map((t3) => Math.abs(h - t3)))
-        : 72;
-      const isPostKeyDay = keyHours.some((kh) => h - kh >= 18 && h - kh <= 30)
-        ? 1
-        : 0;
-      const score =
-        1.5 * minT3Gap +
-        15 * isPostKeyDay -
-        (ds.dayIndex === longDayIdx - 1 ? 20 : 0) -
-        0.2 * ds.cogLoad;
-      if (score > bestScore) {
-        bestScore = score;
-        bestDay = { ds, h };
-      }
-    }
-    if (bestDay) {
-      const { ds, h } = bestDay;
-      const dur = Math.min(45, ds.remMinutes);
-      const tss = 33;
+      ds.remMinutes -= p.dur;
+      ds.tssUsed += p.tss;
+      tssRem -= p.tss;
+      durRem -= p.dur;
+      longDayIdx = ds.dayIndex;
+      decisionLog.push({
+        dayIndex: ds.dayIndex,
+        dateISO: ds.dateISO ?? null,
+        type: "LONG_Z1",
+        action: "placed",
+        reason: `Sortie longue Z1 (${p.dur} min) placée par backtracking.`,
+      });
+    } else if (p.kind === "KEY") {
+      ds.events.push({
+        type: p.type,
+        sport: p.sp,
+        intensityTier: p.tier,
+        durationMin: p.dur,
+        tss: p.tss,
+        startHour: ds.startHour,
+        startMinute: ds.startMinute,
+        locked: false,
+      });
+      ds.remMinutes -= p.dur;
+      ds.tssUsed += p.tss;
+      tssRem -= p.tss;
+      durRem -= p.dur;
+      keyHours.push(p.h);
+      if (p.tier === 3) tier3Hours.push(p.h);
+      placedKeysBySolver += 1;
+      decisionLog.push({
+        dayIndex: ds.dayIndex,
+        dateISO: ds.dateISO ?? null,
+        type: p.type,
+        action: "placed",
+        reason:
+          p.tier === 3
+            ? "Séance clé SV2+ placée (≥48h clés, ≥36h kBox)."
+            : "Séance clé Z2 placée (≥48h clés).",
+      });
+    } else if (p.kind === "KBOX") {
       ds.events.push({
         type: "KBOX_STRENGTH",
         sport: "WeightTraining",
         intensityTier: 0,
         isEccentricKbox: true,
         eccentricStrainEst: 140,
-        durationMin: dur,
-        tss,
+        durationMin: p.dur,
+        tss: p.tss,
         startHour: ds.startHour,
+        startMinute: ds.startMinute,
         locked: false,
       });
-      ds.remMinutes -= dur;
-      ds.tssUsed += tss;
-      tssRem -= tss;
-      durRem -= dur;
-      kboxHours.push(h);
+      ds.remMinutes -= p.dur;
+      ds.tssUsed += p.tss;
+      tssRem -= p.tss;
+      durRem -= p.dur;
+      kboxHours.push(p.h);
+      placedKboxBySolver += 1;
+      decisionLog.push({
+        dayIndex: ds.dayIndex,
+        dateISO: ds.dateISO ?? null,
+        type: "KBOX_STRENGTH",
+        action: "placed",
+        reason: "Renforcement kBox placé (≥36h SV2+, ≥48h inter-kBox).",
+      });
     }
   }
 
@@ -2107,12 +2412,56 @@ export function allocateWeeklyPlan(input) {
     0
   );
   const warnings = [];
-  if (kboxHours.length < safeKboxCount) {
-    warnings.push(`KBOX_PARTIAL:${kboxHours.length}/${safeKboxCount}`);
+  const violations = [];
+  const restDaysActual = dayState.filter((d) => d.events.length === 0).length;
+  if (restDaysActual < minRestDays) {
+    violations.push({
+      rule: "MIN_REST_DAYS",
+      cause: `Seulement ${restDaysActual}/${minRestDays} jour(s) de repos disponibles sous les verrous/disponibilités.`,
+      slot: null,
+      expected: minRestDays,
+      actual: restDaysActual,
+    });
+    decisionLog.push({
+      dayIndex: null,
+      dateISO: null,
+      type: "REST",
+      action: "violation",
+      reason: `Quota minRestDays non atteint (${restDaysActual}/${minRestDays}).`,
+    });
+  }
+  if (placedKbox + placedKboxBySolver < safeKboxCount) {
+    warnings.push(`KBOX_PARTIAL:${placedKbox + placedKboxBySolver}/${safeKboxCount}`);
+    violations.push({
+      rule: "KBOX_QUOTA",
+      cause: `Impossible de placer ${safeKboxCount} séance(s) kBox sous les contraintes 36h SV2+ / 48h inter-kBox / équipement.`,
+      slot: "kbox",
+      expected: safeKboxCount,
+      actual: placedKbox + placedKboxBySolver,
+    });
+    decisionLog.push({
+      dayIndex: null,
+      dateISO: null,
+      type: "KBOX_STRENGTH",
+      action: "violation",
+      reason: `Quota kBox partiel (${placedKbox + placedKboxBySolver}/${safeKboxCount}).`,
+    });
+  }
+  if (placedKeysBySolver < keyQueue.length && safeTssTarget >= 35) {
+    violations.push({
+      rule: "KEY_QUOTA",
+      cause: `Seulement ${placedKeysBySolver}/${keyQueue.length} séance(s) clé(s) placée(s) sous contrainte 48h / minRestDays / budget TSS.`,
+      slot: "key",
+      expected: keyQueue.length,
+      actual: placedKeysBySolver,
+    });
   }
   if (Math.abs(totalTss - safeTssTarget) > Math.max(25, 0.12 * safeTssTarget)) {
     warnings.push(`TSS_DEVIATION:${totalTss - safeTssTarget}`);
   }
+
+  const foster = computeFosterMonotonyStrain(dayState.map((d) => d.tssUsed));
+  const searchTruncated = btNodes >= MAX_BT_NODES;
 
   return {
     days: dayState,
@@ -2121,10 +2470,19 @@ export function allocateWeeklyPlan(input) {
       tssDelta: totalTss - safeTssTarget,
       totalMinutes,
       durationDelta: totalMinutes - safeDurTarget,
-      kboxPlaced: kboxHours.length,
+      kboxPlaced: placedKbox + placedKboxBySolver,
       keysPlaced: keyHours.length,
+      fosterMonotony: foster.fosterMonotony,
+      fosterStrain: foster.fosterStrain,
+      monotonyAlert: foster.monotonyAlert,
       warnings,
     },
+    constraintAudit: {
+      lockedConflicts,
+      violations,
+      searchTruncated,
+    },
+    decisionLog,
   };
 }
 
@@ -2674,6 +3032,8 @@ export function generateWeeklyDraft({
       baselineComparison,
       blueprintTransfer,
     },
+    constraintAudit: solved.constraintAudit,
+    decisionLog: solved.decisionLog,
   };
 }
 
@@ -2829,17 +3189,31 @@ export function recalibrateDraftForToday({
     nextSessions.push(updated);
   }
 
+  const decisionLog = changes.map((c) => ({
+    dateISO: c.date,
+    external_id: c.external_id,
+    action: "recalibrated",
+    beforeName: c.beforeName,
+    afterName: c.afterName,
+    reason: c.reason,
+  }));
+
   return {
     updatedDraft: {
       ...weeklyDraft,
       status: changes.length > 0 ? "modified" : weeklyDraft.status,
       sessions: nextSessions,
+      decisionLog: [
+        ...(Array.isArray(weeklyDraft.decisionLog) ? weeklyDraft.decisionLog : []),
+        ...decisionLog,
+      ],
     },
     diffSummary: {
       changedCount: changes.length,
       changedDays: [...new Set(changes.map((c) => c.date))],
       changes,
     },
+    decisionLog,
   };
 }
 

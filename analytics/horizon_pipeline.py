@@ -1145,10 +1145,15 @@ def _build_daily_ewma_series(
         """,
         [ref_date],
     ).fetchall()
-    act_ewma_by_date: dict[date, tuple[float, float]] = {
-        d: (float(fit), float(fat)) for d, fit, fat in act_ewma_rows
-    }
-    seed_row = act_ewma_rows[0] if act_ewma_rows else None
+    act_ewma_by_date: dict[date, tuple[float, float]] = {}
+    seed_row: tuple[date, float, float] | None = None
+    for d, fit, fat in act_ewma_rows:
+        fit_f = to_finite_float(fit)
+        fat_f = to_finite_float(fat)
+        if fit_f is not None and fat_f is not None:
+            act_ewma_by_date[d] = (fit_f, fat_f)
+            if seed_row is None:
+                seed_row = (d, fit_f, fat_f)
 
     well_rows = con.execute(
         """
@@ -1286,6 +1291,35 @@ def _compute_max_sustainable_ctl(series: list[dict[str, Any]]) -> tuple[float | 
     max_sust = round(float(np.percentile(target_ctls, 95)), 2) if target_ctls else None
     p90_ramp = round(float(np.percentile(ramp_rates, 90)), 2) if ramp_rates else None
     return max_sust, p90_ramp
+
+
+def _compute_decoupled_acwr_and_foster(
+    series: list[dict[str, Any]],
+) -> tuple[float | None, float | None, float | None, bool]:
+    """Calcule l'ACWR découplé (J-6..J0 / J-27..J-7) et la Monotonie/Strain de Foster (7j)."""
+    if not series:
+        return None, None, None, False
+    loads = [
+        max(0.0, float(to_finite_float(pt.get("tss")) or 0.0))
+        for pt in series[-28:]
+    ]
+    acute = loads[-7:]
+    chronic = loads[:-7] if len(loads) > 7 else []
+    acute_avg = sum(acute) / max(1, len(acute))
+    chronic_avg = (sum(chronic) / len(chronic)) if chronic else 0.0
+    acwr_decoupled = round(acute_avg / max(chronic_avg, 20.0), 3)
+
+    arr7 = ([0.0] * max(0, 7 - len(acute))) + acute
+    weekly_load = sum(arr7)
+    if weekly_load <= 0.0:
+        return acwr_decoupled, 0.0, 0.0, False
+    mean7 = weekly_load / 7.0
+    var7 = sum((x - mean7) ** 2 for x in arr7) / 7.0
+    std7 = math.sqrt(max(0.0, var7))
+    monotony = 10.0 if std7 < 1e-6 else min(10.0, max(0.0, mean7 / std7))
+    monotony_r = round(monotony, 2)
+    strain_r = round(weekly_load * monotony_r, 1)
+    return acwr_decoupled, monotony_r, strain_r, monotony_r > 2.0
 
 
 def _compute_biomarker_window(
@@ -1868,6 +1902,9 @@ def compute_horizon_snapshot(
     daily_series, _ = _build_daily_ewma_series(con, ref_date)
     latest_pt = daily_series[-1] if daily_series else None
     max_sust_ctl, p90_ramp = _compute_max_sustainable_ctl(daily_series)
+    acwr_decoupled, foster_monotony, foster_strain, monotony_alert = (
+        _compute_decoupled_acwr_and_foster(daily_series)
+    )
 
     # Volume 90j et par sport
     cutoff_90 = ref_date - timedelta(days=90)
@@ -1975,6 +2012,10 @@ def compute_horizon_snapshot(
             atl=cur_atl,
             tsb=cur_tsb,
             rampRate=cur_ramp,
+            acwrDecoupled=acwr_decoupled,
+            fosterMonotony=foster_monotony,
+            fosterStrain=foster_strain,
+            monotonyAlert=monotony_alert,
         ),
         biomarkers60d=biomarkers_60,
         biomarkers180d=biomarkers_180,

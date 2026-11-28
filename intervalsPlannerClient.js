@@ -388,9 +388,11 @@ export async function fetchJsonWithBackoff(
       } catch {
         errorSnippet = "";
       }
-      throw new Error(
+      const httpErr = new Error(
         `Erreur HTTP ${response.status} Intervals.icu${errorSnippet ? ` : ${errorSnippet}` : ""}`
       );
+      httpErr.status = response.status;
+      throw httpErr;
     } catch (err) {
       const isUserAbort = Boolean(externalSignal?.aborted);
       const isTimeoutAbort = timedOut || (!isUserAbort && err?.name === "AbortError");
@@ -904,13 +906,20 @@ function resolveWebPlannerExternalId(item, index = 0) {
     ? rawDate
     : toIsoDate(new Date());
 
+  const hasExplicitSlot =
+    (typeof item.slot === "string" && item.slot.trim().length > 0) ||
+    (typeof item.id === "string" && item.id.trim().length > 0);
   const rawSlot = String(
-    item.slot ?? item.kind ?? item.type ?? `s${index + 1}`
+    item.slot ?? item.id ?? item.kind ?? item.type ?? `s${index + 1}`
   )
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, "-")
     .replace(/^-+|-+$/g, "");
-  const slotPart = rawSlot || `s${index + 1}`;
+  const baseSlot = rawSlot || `s${index + 1}`;
+  const slotPart =
+    !hasExplicitSlot && index > 0 && !baseSlot.endsWith(`-s${index + 1}`)
+      ? `${baseSlot}-s${index + 1}`
+      : baseSlot;
 
   return `${WEBPLANNER_EXTERNAL_PREFIX}${datePart}:${slotPart}`;
 }
@@ -1024,9 +1033,18 @@ export function formatDraftItemToIntervalEvent(item, index = 0) {
  * @param {Array<Record<string, any>>} [existingRemoteEvents=[]]
  */
 export function computeCalendarDiff(draftItems = [], existingRemoteEvents = []) {
+  const extIdCounts = new Map();
   const formattedDrafts = (Array.isArray(draftItems) ? draftItems : [])
     .filter((item) => item && item.lockedManual !== true)
-    .map((item, idx) => formatDraftItemToIntervalEvent(item, idx));
+    .map((item, idx) => {
+      const ev = formatDraftItemToIntervalEvent(item, idx);
+      const count = (extIdCounts.get(ev.external_id) ?? 0) + 1;
+      extIdCounts.set(ev.external_id, count);
+      if (count > 1) {
+        ev.external_id = `${ev.external_id}-${count}`;
+      }
+      return ev;
+    });
 
   /** @type {Map<string, Record<string, any>>} */
   const managedRemoteByExtId = new Map();
@@ -1108,6 +1126,10 @@ export async function pushWeeklyDraftToIntervals({
   const authHeader = buildBasicAuthHeader(apiKey);
   const diff = computeCalendarDiff(draftItems, existingRemoteEvents);
 
+  let upsertSucceeded = diff.toUpsert.length === 0;
+  const deletedIds = [];
+  const deletedExtIds = new Set();
+
   try {
     let upserted = [];
     if (diff.toUpsert.length > 0) {
@@ -1125,9 +1147,9 @@ export async function pushWeeklyDraftToIntervals({
         { fetchImpl, timeoutMs, maxRetries }
       );
       upserted = Array.isArray(res) ? res : [];
+      upsertSucceeded = true;
     }
 
-    const deletedIds = [];
     for (const remoteEv of diff.toDelete) {
       const extId =
         typeof remoteEv?.external_id === "string"
@@ -1139,15 +1161,25 @@ export async function pushWeeklyDraftToIntervals({
       if (remoteEv.id === undefined || remoteEv.id === null || remoteEv.id === "") {
         continue;
       }
-      await fetchJsonWithBackoff(
-        `${INTERVALS_BASE_URL}/athlete/${aid}/events/${encodeURIComponent(String(remoteEv.id))}`,
-        {
-          method: "DELETE",
-          headers: { Authorization: authHeader, Accept: "application/json" },
-        },
-        { fetchImpl, timeoutMs, maxRetries }
-      );
+      try {
+        await fetchJsonWithBackoff(
+          `${INTERVALS_BASE_URL}/athlete/${aid}/events/${encodeURIComponent(String(remoteEv.id))}`,
+          {
+            method: "DELETE",
+            headers: { Authorization: authHeader, Accept: "application/json" },
+          },
+          { fetchImpl, timeoutMs, maxRetries }
+        );
+      } catch (delErr) {
+        const isNotFound =
+          delErr?.status === 404 ||
+          /\bErreur HTTP 404\b/.test(String(delErr?.message ?? ""));
+        if (!isNotFound) {
+          throw delErr;
+        }
+      }
       deletedIds.push(String(remoteEv.id));
+      deletedExtIds.add(extId);
     }
 
     return {
@@ -1162,24 +1194,32 @@ export async function pushWeeklyDraftToIntervals({
     };
   } catch (err) {
     if (outbox && typeof outbox.enqueueOutbox === "function") {
+      const remainingToUpsert = upsertSucceeded ? [] : diff.toUpsert;
+      const remainingToDelete = diff.toDelete
+        .filter((ev) => {
+          const extId = String(ev?.external_id ?? "").trim();
+          return (
+            extId.startsWith(WEBPLANNER_EXTERNAL_PREFIX) &&
+            !deletedExtIds.has(extId)
+          );
+        })
+        .map((ev) => ({ id: ev.id, external_id: ev.external_id }));
+
       const firstDate =
+        remainingToUpsert[0]?.start_date_local?.slice(0, 10) ??
         diff.toUpsert[0]?.start_date_local?.slice(0, 10) ??
         toIsoDate(new Date());
       const batchId = weekKey
         ? `${WEBPLANNER_EXTERNAL_PREFIX}batch:${weekKey}`
-        : `${WEBPLANNER_EXTERNAL_PREFIX}batch:${firstDate}:${diff.toUpsert.length}`;
+        : `${WEBPLANNER_EXTERNAL_PREFIX}batch:${firstDate}:${remainingToUpsert.length}`;
 
       const outboxEntry = await outbox.enqueueOutbox({
         external_id: batchId,
         kind: "weekly_draft_sync",
         athleteId: decodeURIComponent(aid),
         weekKey: weekKey || null,
-        toUpsert: diff.toUpsert,
-        toDelete: diff.toDelete
-          .filter((ev) =>
-            String(ev?.external_id ?? "").startsWith(WEBPLANNER_EXTERNAL_PREFIX)
-          )
-          .map((ev) => ({ id: ev.id, external_id: ev.external_id })),
+        toUpsert: remainingToUpsert,
+        toDelete: remainingToDelete,
       });
 
       return {

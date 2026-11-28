@@ -1064,12 +1064,33 @@ function renderTodayTab() {
     if (pills.length === 0) {
       pills.push(el("span", "pill-badge is-green", "Aucun veto physiologique actif"));
     }
+    const baseStats = state.horizonSnapshot?.data?.biomarkers60d ?? {};
+    const hrvCount = Number(baseStats?.hrv?.count ?? 0);
+    const maxBaseN = Math.max(
+      hrvCount,
+      ...Object.values(baseStats).map((b) => Number(b?.count ?? 0))
+    );
+    pills.push(
+      el(
+        "span",
+        `pill-badge ${maxBaseN >= 28 ? "is-green" : maxBaseN >= 7 ? "is-amber" : ""}`,
+        `Baseline : ${Math.min(60, Math.max(0, maxBaseN))}/60j`
+      )
+    );
     vetoRow.replaceChildren(...pills);
   }
 
   const todayLabel = document.getElementById("today-date-label");
   if (todayLabel) {
-    todayLabel.textContent = `Date J0 : ${state.todayIso} (Semaine ${state.weekIso})`;
+    const j0Logs = (state.weeklyDraft?.decisionLog ?? []).filter(
+      (entry) =>
+        entry &&
+        (entry.dateISO === state.todayIso || entry.action === "recalibrated")
+    );
+    const logSummary = j0Logs.length
+      ? ` · Décisions J0 : ${j0Logs.map((l) => l.reason).slice(0, 2).join(" | ")}`
+      : "";
+    todayLabel.textContent = `Date J0 : ${state.todayIso} (Semaine ${state.weekIso})${logSummary}`;
   }
 
   const todayList = document.getElementById("today-sessions-list");
@@ -1509,6 +1530,39 @@ function renderWeekTab() {
           `${dH} h · ${dTss} TSS`
         )
       );
+      const sm = state.weeklyDraft?.summary;
+      if (sm && Number.isFinite(sm.fosterMonotony)) {
+        row.append(
+          el(
+            "span",
+            `pill-badge ${sm.monotonyAlert ? "is-red" : "is-green"}`,
+            `Monotonie ${sm.fosterMonotony} · Strain ${sm.fosterStrain ?? 0}`
+          )
+        );
+      }
+      const audit = state.weeklyDraft?.constraintAudit;
+      if (
+        audit &&
+        (audit.lockedConflicts?.length > 0 ||
+          audit.violations?.length > 0 ||
+          audit.searchTruncated)
+      ) {
+        const parts = [];
+        if (audit.lockedConflicts?.length) {
+          parts.push(`${audit.lockedConflicts.length} conflit(s) verrous`);
+        }
+        if (audit.violations?.length) {
+          parts.push(
+            audit.violations.map((v) => `${v.rule}: ${v.cause}`).join(" ; ")
+          );
+        }
+        if (audit.searchTruncated) {
+          parts.push("recherche bornée tronquée");
+        }
+        row.append(
+          el("span", "pill-badge is-amber", `Audit solveur : ${parts.join(" · ")}`)
+        );
+      }
       const children = [row];
       if (bc.objectiveSummary) {
         children.push(el("span", "muted-text", bc.objectiveSummary));
@@ -2935,6 +2989,9 @@ function bindEvents() {
         sleepSecs: numOrUndef("sleepHours") !== null ? numOrUndef("sleepHours") * 3600 : null,
         WBLTAsym: numOrUndef("WBLTAsym"),
         RaideurCheville: numOrUndef("RaideurCheville"),
+        handgripMax: numOrUndef("handgripMax"),
+        pvtMedianMs: numOrUndef("pvtMedianMs"),
+        pvtLapses: numOrUndef("pvtLapses"),
         ctl: state.trajectoryContext?.currentCtl ?? 55,
         atl: state.trajectoryContext?.currentAtl ?? 55,
       },

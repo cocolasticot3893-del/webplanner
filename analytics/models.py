@@ -34,6 +34,18 @@ class CurrentLoadSnapshot(StrictModel):
     atl: float | None = Field(default=None, description="Acute Training Load (7j)")
     tsb: float | None = Field(default=None, description="Training Stress Balance (CTL - ATL)")
     rampRate: float | None = Field(default=None, description="Variation CTL sur 7 jours")
+    acwrDecoupled: float | None = Field(
+        default=None, description="ACWR découplé (moyenne J-6..J0 / moyenne J-27..J-7)"
+    )
+    fosterMonotony: float | None = Field(
+        default=None, ge=0, description="Monotonie de Foster sur 7 jours (mu / sigma)"
+    )
+    fosterStrain: float | None = Field(
+        default=None, ge=0, description="Strain de Foster sur 7 jours (charge_7j * monotonie)"
+    )
+    monotonyAlert: bool = Field(
+        default=False, description="Alerte monotonie élevée (> 2.0)"
+    )
 
 
 class BiomarkerBaselineStats(StrictModel):
