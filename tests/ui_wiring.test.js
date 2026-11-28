@@ -107,7 +107,7 @@ describe("WebPlanner PWA — câblage ESM, Service Worker et sécurité DOM/CSP"
     assert.ok(yaml.includes('app_monogram: "WP"'));
 
     const sw = readFileSync(join(ROOT_DIR, "sw.js"), "utf8");
-    assert.ok(sw.includes('const CACHE_NAME = "webplanner-v4.2"'));
+    assert.ok(sw.includes('const CACHE_NAME = "webplanner-v4.3"'));
 
     const { ARCHETYPE_IDS } = await import("../workoutBuilder.js");
     assert.equal(ARCHETYPE_IDS.length, 11);

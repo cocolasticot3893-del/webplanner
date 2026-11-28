@@ -140,10 +140,16 @@ export function updateReadinessFlags(partial = {}, storageImpl = null) {
 export function recordInterferenceEvent(type, meta = {}, storageImpl = null) {
   const keyMap = {
     kbox: "lastKbox",
+    KBOX_HEAVY: "lastKbox",
     keyRide: "lastKeyRide",
+    KEY_RIDE: "lastKeyRide",
     cwi: "lastCwi",
+    CWI_COLD: "lastCwi",
     rmt: "lastRmt",
+    RMT_K5_MAX: "lastRmt",
+    RMT_ISOCAPNIC: "lastRmt",
     env: "lastEnv",
+    HEAT_OR_HYPOXIA: "lastEnv",
   };
   const targetKey = keyMap[String(type ?? "")];
   const ledger = readEcosystemLedger(storageImpl);
