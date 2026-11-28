@@ -444,4 +444,23 @@ describe("nutritionEngine.js — Fuel for the Work Required 24h Pesco-Végétari
       Math.round(tue3000.carbsG * 4 + tue3000.proteinG * 4 + tue3000.fatG * 9)
     );
   });
+
+  it("calcule un workKj réaliste (2000-3400 kJ) et un tdeeKcal cohérent (4300-5700 kcal) pour 200 min / 154 TSS", () => {
+    const plan = computeWeeklyNutritionPlan({
+      weekKey: "2026-W49",
+      todayIso: "2026-12-01",
+      athleteProfile: { weightKg: 70, ftpW: 320 },
+      completedActivities: [
+        {
+          start_date_local: "2026-12-01T08:00:00",
+          type: "Ride",
+          moving_time: 12000, // 200 min
+          icu_training_load: 154,
+        },
+      ],
+    });
+    const tue = plan.days[1];
+    assert.ok(tue.workKj >= 2000 && tue.workKj <= 3400, `workKj hors bornes: ${tue.workKj}`);
+    assert.ok(tue.tdeeKcal >= 4300 && tue.tdeeKcal <= 5700, `tdeeKcal hors bornes: ${tue.tdeeKcal}`);
+  });
 });

@@ -101,7 +101,8 @@ function isThermalSession(item) {
 function computeActivityWorkKj(act, ftpW) {
   const joules = Number(act?.icu_joules ?? act?.work ?? 0);
   if (Number.isFinite(joules) && joules > 1000) {
-    return Math.round(joules / 1000);
+    // Certains exports Intervals.icu fournissent `work` déjà en kJ (< 20000) plutôt qu'en Joules
+    return joules > 20000 ? Math.round(joules / 1000) : Math.round(joules);
   }
   const sec = Math.max(0, Number(act?.moving_time ?? act?.elapsed_time ?? 0));
   if (sec <= 0) return 0;
@@ -112,12 +113,15 @@ function computeActivityWorkKj(act, ftpW) {
   if (Number.isFinite(avgW) && avgW > 40) {
     return Math.round((avgW * sec) / 1000);
   }
+  const tss = Number(act?.icu_training_load ?? 0);
   const rawIf =
     Number(act?.icu_intensity) > 2
       ? Number(act.icu_intensity) / 100
       : Number(act?.icu_intensity) > 0
         ? Number(act.icu_intensity)
-        : 0.68;
+        : tss > 0
+          ? Math.sqrt((tss * 36) / sec)
+          : 0.68;
   return Math.round((ftpW * clamp(rawIf, 0.5, 1.15) * sec) / 1000);
 }
 
