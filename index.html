@@ -390,6 +390,7 @@
 
             <div id="week-blueprint-banner" class="baseline-banner" hidden></div>
             <div id="week-baseline-comparison" class="baseline-banner" hidden></div>
+            <div id="quinzaine-basket-banner" class="baseline-banner" hidden></div>
 
             <div class="controls-bar">
               <label class="field">
@@ -732,6 +733,50 @@
                 <label class="field">
                   <span>Mental JITAI / sem (0–4)</span>
                   <input type="number" name="mentalPerWeek" min="0" max="4" step="1" class="tabular-num" />
+                </label>
+                <label class="field">
+                  <span>Architecture temporelle</span>
+                  <select name="planArchitecture" id="plan-architecture-select">
+                    <option value="WEEK_7D">Semaine 7j</option>
+                    <option value="WAVE_3D">Quinzaine · Vagues 3j</option>
+                    <option value="WAVE_4D">Quinzaine · Vagues 4j</option>
+                    <option value="POLARIZED_Q">Quinzaine · Polarisé</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Levier kBox4</span>
+                  <select name="leverKbox" id="lever-priority-kbox">
+                    <option value="PRIORITY">Priorité</option>
+                    <option value="MAINTENANCE">Maintien (MED)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Levier RMT</span>
+                  <select name="leverRmt" id="lever-priority-rmt">
+                    <option value="MAINTENANCE">Maintien (MED)</option>
+                    <option value="PRIORITY">Priorité</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Levier Froid CWI</span>
+                  <select name="leverCwi" id="lever-priority-cwi">
+                    <option value="MAINTENANCE">Maintien (MED)</option>
+                    <option value="PRIORITY">Priorité</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Levier Chaleur CORE</span>
+                  <select name="leverHeat" id="lever-priority-heat">
+                    <option value="MAINTENANCE">Maintien (MED)</option>
+                    <option value="PRIORITY">Priorité</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Levier Hypoxie</span>
+                  <select name="leverHypoxia" id="lever-priority-hypoxia">
+                    <option value="MAINTENANCE">Maintien (MED)</option>
+                    <option value="PRIORITY">Priorité</option>
+                  </select>
                 </label>
                 <div class="actions-row full-span">
                   <button type="submit" class="btn btn-secondary btn-sm">

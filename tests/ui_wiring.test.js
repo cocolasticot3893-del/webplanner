@@ -170,4 +170,19 @@ describe("WebPlanner PWA — câblage ESM, Service Worker et sécurité DOM/CSP"
     assert.ok(widgetJs.includes('class="ghw-drawer" role="dialog" aria-modal="true" aria-label="Chat Gemini" hidden>'), "Le tiroir Gemini doit être fermé (hidden) par défaut");
     assert.ok(widgetJs.includes('data-action="open-chat"'), "L'accès Gemini interne dans la modale doit rester présent");
   });
+
+  it("Lot 3B — sélecteur d'architecture vagues, 5 priorités de leviers et bandeau Panier de Quinzaine", () => {
+    const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+    for (const id of [
+      "plan-architecture-select",
+      "lever-priority-kbox",
+      "lever-priority-rmt",
+      "lever-priority-cwi",
+      "lever-priority-heat",
+      "lever-priority-hypoxia",
+      "quinzaine-basket-banner",
+    ]) {
+      assert.ok(html.includes(`id="${id}"`), `ID Lot 3B manquant dans index.html : ${id}`);
+    }
+  });
 });

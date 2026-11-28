@@ -59,7 +59,9 @@ import {
 import {
   computeHorizonTrajectory,
   computeMultidimensionalReadiness,
+  computeQuinzaineBasket,
   evaluateWeeklyClosedLoop,
+  generateQuinzaineDraft,
   generateWeeklyDraft,
   recalibrateDraftForToday,
   reoptimizeRemainingWeek,
@@ -1517,6 +1519,30 @@ function renderWeekTab() {
       bpBanner.replaceChildren(...nodes);
     } else {
       bpBanner.hidden = true;
+    }
+  }
+
+  const qBanner = document.getElementById("quinzaine-basket-banner");
+  if (qBanner) {
+    const qDraft = state.quinzaineDraft;
+    if (qDraft?.quinzaineBasket && qDraft?.placedCounts) {
+      qBanner.hidden = false;
+      const b = qDraft.quinzaineBasket;
+      const p = qDraft.placedCounts;
+      const qRow = el("div", "meta-row tabular-num");
+      qRow.append(
+        el(
+          "strong",
+          "",
+          `Panier Quinzaine (${qDraft.waveProfile}) : Endurance ${p.enduranceHours}h · Clés ${p.keys} · kBox ${p.kbox}/${b.targets.kbox} · RMT ${p.rmt}/${b.targets.rmt} · CWI ${p.cwi}/${b.targets.cwi} · Chaleur ${p.heat}/${b.targets.heat} · Hypoxie ${p.hypoxia}/${b.targets.hypoxia}`
+        )
+      );
+      if (b.medPruned) {
+        qRow.append(el("span", "pill-badge is-amber", "MED actif"));
+      }
+      qBanner.replaceChildren(qRow);
+    } else {
+      qBanner.hidden = true;
     }
   }
 

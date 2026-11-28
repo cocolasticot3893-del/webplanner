@@ -7,9 +7,13 @@ import {
   computeDecoupledAcwr,
   computeFosterMonotonyStrain,
   computeMultidimensionalReadiness,
+  computeQuinzaineBasket,
   evaluateDirectionalInterference,
+  generateQuinzaineDraft,
   generateWeeklyDraft,
+  pruneQuinzaineByMed,
   recalibrateDraftForToday,
+  resolveDissociatedArbitration,
 } from "../plannerEngine.js";
 
 function makeBaseDays(overrides = {}) {
@@ -421,5 +425,102 @@ describe("Lot 2A — solveur combinatoire exact, unification horaire, constraint
     const sumTss = workouts.reduce((a, s) => a + Math.round(s.icu_training_load ?? 0), 0);
     assert.equal(draft.summary.totalTss, sumTss);
     assert.equal(draft.summary.baselineComparison.plannedTss, sumTss);
+  });
+
+  it("Lot 3B — Panier de quinzaine WAVE_3D, WAVE_4D et POLARIZED_Q (12j actifs + 2-3j repos) & zéro empilement heat+hypoxia", () => {
+    for (const waveProfile of ["WAVE_3D", "WAVE_4D", "POLARIZED_Q"]) {
+      const q = generateQuinzaineDraft({
+        startDateIso: "2026-11-30",
+        totalDays: 14,
+        restDays: 2,
+        waveProfile,
+        monthlyLeverPriorities: {
+          kbox: "PRIORITY",
+          heat: "PRIORITY",
+          rmt: "MAINTENANCE",
+          cwi: "MAINTENANCE",
+          hypoxia: "MAINTENANCE",
+        },
+      });
+      assert.equal(q.dates.length, 14);
+      assert.equal(q.quinzaineBasket.activeDays, 12);
+      assert.equal(q.quinzaineBasket.restDays, 2);
+      assert.equal(q.quinzaineBasket.allostaticCapActive, true);
+      // Plafond allostatique : leviers MAINTENANCE réduits à leur borne basse
+      assert.equal(q.quinzaineBasket.targets.rmt, 1);
+      assert.equal(q.quinzaineBasket.targets.hypoxia, 1);
+
+      // Jours de repos fin de quinzaine strictement vides
+      const restDates = new Set(q.dates.slice(12));
+      for (const s of q.sessions) {
+        assert.equal(restDates.has(s.date), false, `Séance sur jour de repos ${s.date}`);
+      }
+
+      // Zéro empilement heat + hypoxia le même jour
+      const byDate = new Map();
+      for (const s of q.sessions) {
+        const list = byDate.get(s.date) ?? [];
+        list.push(s.kind);
+        byDate.set(s.date, list);
+      }
+      for (const [d, kinds] of byDate.entries()) {
+        assert.equal(
+          kinds.includes("HEAT_CORE") && kinds.includes("HYPOXIA"),
+          false,
+          `Empilement interdit heat+hypoxia le ${d}`
+        );
+      }
+    }
+  });
+
+  it("Lot 3B — Arbitrage dissocié SNA vs SNC/Tendon", () => {
+    const sampleDraft = {
+      sessions: [
+        { date: "2026-12-01", kind: "RMT_ISOCAPNIC", name: "Isocapnic VIH" },
+        { date: "2026-12-01", kind: "CWI_COLD", name: "CWI 10°C" },
+        { date: "2026-12-01", kind: "KEY_RIDE", intensityTier: 3, name: "VO2max" },
+        { date: "2026-12-01", kind: "KBOX_HEAVY", isEccentricKbox: true, durationMin: 45, name: "kBox4 Lourde" },
+        { date: "2026-12-01", kind: "RUN_TRAIL", name: "Trail Sprint" },
+      ],
+    };
+
+    const snaRed = resolveDissociatedArbitration({
+      sna: "RED",
+      snc: "GREEN",
+      tendon: "GREEN",
+      draft: sampleDraft,
+    });
+    assert.ok(snaRed.actions.includes("cut_isocapnic_vih"));
+    assert.ok(snaRed.actions.includes("downgrade_cwi_to_dive_reflex"));
+    assert.ok(snaRed.actions.includes("defer_sv2_vo2"));
+    assert.ok(snaRed.actions.includes("allow_short_neural_kbox"));
+
+    const sncRed = resolveDissociatedArbitration({
+      sna: "GREEN",
+      snc: "RED",
+      tendon: "GREEN",
+      draft: sampleDraft,
+    });
+    assert.ok(sncRed.actions.includes("downgrade_kbox_to_isometrics"));
+    assert.ok(sncRed.actions.includes("cut_sprint_or_trail"));
+  });
+
+  it("Lot 3B — Coupe MED protège PRIORITY et élague MAINTENANCE dans l'ordre strict (CWI -> RMT -> kBox)", () => {
+    const basket = computeQuinzaineBasket({
+      kbox: "MAINTENANCE",
+      rmt: "MAINTENANCE",
+      cwi: "MAINTENANCE",
+      heat: "PRIORITY",
+      hypoxia: "MAINTENANCE",
+    });
+    const { basket: pruned, decisionLog } = pruneQuinzaineByMed(basket, "test_overflow");
+    assert.equal(pruned.medPruned, true);
+    assert.equal(pruned.targets.heat, 4, "Le levier PRIORITY (heat) doit être protégé");
+    assert.deepEqual(
+      decisionLog.map((d) => d.lever),
+      ["cwi", "rmt", "kbox"]
+    );
+    assert.equal(pruned.targets.rmt, 1);
+    assert.equal(pruned.targets.kbox, 1);
   });
 });

@@ -3885,3 +3885,445 @@ export function reoptimizeRemainingWeek({
     },
   };
 }
+
+// =========================================================================
+// LOT 3B : QUINZAINE, VAGUES 3J/4J/POLARISÉ, BUDGET MENSUEL PONDÉRÉ & MED
+// =========================================================================
+
+export const LEVER_KEYS = Object.freeze(["kbox", "rmt", "cwi", "heat", "hypoxia"]);
+
+export const DEFAULT_MONTHLY_LEVER_PRIORITIES = Object.freeze({
+  kbox: "PRIORITY",
+  rmt: "MAINTENANCE",
+  cwi: "MAINTENANCE",
+  heat: "MAINTENANCE",
+  hypoxia: "MAINTENANCE",
+});
+
+const LEVER_QUOTA_BOUNDS = Object.freeze({
+  kbox: { priority: 4, medLow: 1, medHigh: 2 },
+  heat: { priority: 4, medLow: 1, medHigh: 2 },
+  hypoxia: { priority: 4, medLow: 1, medHigh: 2 },
+  rmt: { priority: 4, medLow: 1, medHigh: 2 },
+  cwi: { priority: 6, medLow: 2, medHigh: 4 },
+});
+
+/**
+ * Calcule le Panier de Quinzaine (12 j actifs + 2-3 j repos) selon les priorités mensuelles
+ * (`PRIORITY` vs `MAINTENANCE` MED) avec plafond allostatique.
+ */
+export function computeQuinzaineBasket(
+  monthlyLeverPriorities = DEFAULT_MONTHLY_LEVER_PRIORITIES,
+  { totalDays = 14, restDays = 2 } = {}
+) {
+  const safeTotalDays = clip(Math.round(finiteOrNull(totalDays) ?? 14), 14, 15);
+  const safeRestDays = clip(Math.round(finiteOrNull(restDays) ?? 2), 2, 3);
+  const activeDays = Math.max(10, safeTotalDays - safeRestDays);
+
+  const priorities = {};
+  let priorityCount = 0;
+  for (const key of LEVER_KEYS) {
+    const raw = String(
+      monthlyLeverPriorities?.[key] ?? DEFAULT_MONTHLY_LEVER_PRIORITIES[key]
+    ).toUpperCase();
+    const level = raw === "PRIORITY" ? "PRIORITY" : "MAINTENANCE";
+    priorities[key] = level;
+    if (level === "PRIORITY") priorityCount += 1;
+  }
+
+  const allostaticCapActive = priorityCount >= 2;
+  const targets = {};
+  for (const key of LEVER_KEYS) {
+    const b = LEVER_QUOTA_BOUNDS[key];
+    if (priorities[key] === "PRIORITY") {
+      targets[key] = b.priority;
+    } else {
+      targets[key] = allostaticCapActive ? b.medLow : b.medHigh;
+    }
+  }
+
+  return {
+    totalDays: safeTotalDays,
+    activeDays,
+    restDays: safeRestDays,
+    priorities,
+    priorityCount,
+    allostaticCapActive,
+    targets,
+    medPruned: false,
+    substitutions: [],
+  };
+}
+
+/**
+ * Coupe automatique MED en cas de compression/débordement :
+ * protège les leviers PRIORITY et élague MAINTENANCE dans l'ordre strict :
+ * (1) CWI -50% (substitué par Dive Reflex + KAATSU), (2) RMT à 1/quinzaine, (3) kBox à 1/quinzaine.
+ */
+export function pruneQuinzaineByMed(basket, overflowReason = "compression_allostatique") {
+  const next = {
+    ...basket,
+    targets: { ...(basket?.targets ?? {}) },
+    priorities: { ...(basket?.priorities ?? {}) },
+    substitutions: [...(basket?.substitutions ?? [])],
+    medPruned: true,
+  };
+  const decisionLog = [];
+
+  if (next.priorities.cwi !== "PRIORITY" && (next.targets.cwi ?? 0) > 1) {
+    const before = next.targets.cwi;
+    next.targets.cwi = Math.max(1, Math.floor(before * 0.5));
+    next.substitutions.push({ lever: "cwi", substitute: "Dive Reflex + KAATSU" });
+    decisionLog.push({
+      lever: "cwi",
+      action: "med_pruned",
+      order: 1,
+      before,
+      after: next.targets.cwi,
+      reason: `Coupe MED (${overflowReason}) : CWI -50% substitué par Dive Reflex + KAATSU.`,
+    });
+  }
+
+  if (next.priorities.rmt !== "PRIORITY" && (next.targets.rmt ?? 0) > 1) {
+    const before = next.targets.rmt;
+    next.targets.rmt = 1;
+    decisionLog.push({
+      lever: "rmt",
+      action: "med_pruned",
+      order: 2,
+      before,
+      after: 1,
+      reason: `Coupe MED (${overflowReason}) : Isocapnic VIH réduit à 1/quinzaine.`,
+    });
+  }
+
+  if (next.priorities.kbox !== "PRIORITY" && (next.targets.kbox ?? 0) > 1) {
+    const before = next.targets.kbox;
+    next.targets.kbox = 1;
+    decisionLog.push({
+      lever: "kbox",
+      action: "med_pruned",
+      order: 3,
+      before,
+      after: 1,
+      reason: `Coupe MED (${overflowReason}) : kBox4 réduit à 1 tous les 7–10 j.`,
+    });
+  }
+
+  return { basket: next, decisionLog };
+}
+
+/**
+ * Arbitrage dissocié SNA vs SNC/Tendon sur un brouillon :
+ * - SNA=RED & SNC=GREEN : coupe Isocapnic VIH & CWI < 12°C (-> Dive Reflex / 16-18°C), reporte SV2+/VO2, autorise kBox4 neurale courte.
+ * - SNC=RED ou tendon=RED : rétrograde kBox4 lourde (-> Overcoming Isometrics 4x6s / kBox OTG), coupe sprints/trail, conserve foncier vélo >90 rpm & CWI.
+ */
+export function resolveDissociatedArbitration({
+  sna = "GREEN",
+  snc = "GREEN",
+  tendon = "GREEN",
+  draft = { sessions: [] },
+} = {}) {
+  const snaState = String(sna).toUpperCase();
+  const sncState = String(snc).toUpperCase();
+  const tendonState = String(tendon).toUpperCase();
+
+  const actions = [];
+  const decisionLog = [];
+  const nextSessions = [];
+
+  const isSnaRedOnly = snaState === "RED" && sncState === "GREEN";
+  const isSncOrTendonRed = sncState === "RED" || tendonState === "RED";
+
+  for (const s of Array.isArray(draft?.sessions) ? draft.sessions : []) {
+    const kind = String(s.kind ?? s.type ?? "").toUpperCase();
+    const name = String(s.name ?? "");
+
+    if (isSnaRedOnly) {
+      if (kind.includes("ISOCAPNIC") || /isocapnic/i.test(name)) {
+        actions.push("cut_isocapnic_vih");
+        decisionLog.push({
+          dateISO: s.date ?? null,
+          action: "cut",
+          reason: "SNA=RED & SNC=GREEN : coupe Isocapnic VIH.",
+        });
+        continue;
+      }
+      if (kind.includes("CWI") || /cwi/i.test(name)) {
+        actions.push("downgrade_cwi_to_dive_reflex");
+        decisionLog.push({
+          dateISO: s.date ?? null,
+          action: "downgraded",
+          reason: "SNA=RED & SNC=GREEN : CWI < 12°C basculé vers CWI 16–18°C / Dive Reflex.",
+        });
+        nextSessions.push({
+          ...s,
+          name: "Dive Reflex / CWI 16–18°C",
+          degradedMode: "Dive Reflex / CWI 16-18°C",
+        });
+        continue;
+      }
+      if ((s.intensityTier ?? 0) >= 3) {
+        actions.push("defer_sv2_vo2");
+        decisionLog.push({
+          dateISO: s.date ?? null,
+          action: "deferred",
+          reason: "SNA=RED & SNC=GREEN : report SV2+/VO2.",
+        });
+        nextSessions.push({
+          ...s,
+          intensityTier: 1,
+          name: "Endurance Z1 (SV2+ reporté)",
+        });
+        continue;
+      }
+      if (s.isEccentricKbox || kind.includes("KBOX")) {
+        actions.push("allow_short_neural_kbox");
+        decisionLog.push({
+          dateISO: s.date ?? null,
+          action: "preserved_short_neural",
+          reason: "SNA=RED & SNC=GREEN : kBox4 neurale courte autorisée.",
+        });
+        nextSessions.push({ ...s, durationMin: Math.min(s.durationMin ?? 30, 30) });
+        continue;
+      }
+    }
+
+    if (isSncOrTendonRed) {
+      if (s.isEccentricKbox || kind.includes("KBOX")) {
+        actions.push("downgrade_kbox_to_isometrics");
+        decisionLog.push({
+          dateISO: s.date ?? null,
+          action: "downgraded",
+          reason: "SNC/Tendon=RED : kBox4 lourde rétrogradée vers Overcoming Isometrics 4x6s / kBox OTG.",
+        });
+        nextSessions.push({
+          ...s,
+          isEccentricKbox: false,
+          name: "Overcoming Isometrics 4x6s / kBox OTG",
+          degradedMode: "Overcoming Isometrics 4x6s / kBox OTG",
+        });
+        continue;
+      }
+      if (
+        kind.includes("SPRINT") ||
+        kind.includes("RUN") ||
+        /sprint|trail/i.test(name)
+      ) {
+        actions.push("cut_sprint_or_trail");
+        decisionLog.push({
+          dateISO: s.date ?? null,
+          action: "cut",
+          reason: "SNC/Tendon=RED : coupe sprint/trail (foncier vélo > 90 rpm conservé).",
+        });
+        continue;
+      }
+    }
+
+    nextSessions.push(s);
+  }
+
+  return {
+    updatedDraft: {
+      ...(draft ?? {}),
+      sessions: nextSessions,
+      decisionLog: [
+        ...(Array.isArray(draft?.decisionLog) ? draft.decisionLog : []),
+        ...decisionLog,
+      ],
+    },
+    actions,
+    decisionLog,
+  };
+}
+
+/**
+ * Génère un brouillon de Quinzaine (14–15 j : 12 j actifs + 2–3 j repos) selon
+ * le profil de vague (`WAVE_3D`, `WAVE_4D`, `POLARIZED_Q`) et les priorités mensuelles.
+ * Garantit zéro empilement `heat` + `hypoxia` le même jour et des `external_id` idempotents.
+ */
+export function generateQuinzaineDraft({
+  startDateIso = "2026-11-30",
+  totalDays = 14,
+  restDays = 2,
+  waveProfile = "WAVE_3D",
+  monthlyLeverPriorities = DEFAULT_MONTHLY_LEVER_PRIORITIES,
+  wbltAlert = false,
+  weeklyHoursTarget = 12,
+} = {}) {
+  const basket = computeQuinzaineBasket(monthlyLeverPriorities, {
+    totalDays,
+    restDays,
+  });
+  const profile = ["WAVE_3D", "WAVE_4D", "POLARIZED_Q"].includes(waveProfile)
+    ? waveProfile
+    : "WAVE_3D";
+
+  const baseDate = new Date(`${String(startDateIso).slice(0, 10)}T00:00:00Z`);
+  const dates = Array.from({ length: basket.totalDays }, (_, i) => {
+    const d = new Date(baseDate.getTime() + i * 86400000);
+    return d.toISOString().slice(0, 10);
+  });
+
+  const activeCount = basket.activeDays;
+  const sessions = [];
+  const decisionLog = [];
+  const placed = { kbox: 0, rmt: 0, cwi: 0, heat: 0, hypoxia: 0, keys: 0 };
+
+  const pushEv = (dateISO, slot, ev) => {
+    sessions.push({
+      ...ev,
+      date: dateISO,
+      slot,
+      start_date_local: `${dateISO}T${ev.time ?? "18:00:00"}`,
+      external_id: `webplanner:${dateISO}:${slot}`,
+    });
+  };
+
+  for (let i = 0; i < dates.length; i++) {
+    const dateISO = dates[i];
+    if (i >= activeCount) {
+      decisionLog.push({
+        dayIndex: i,
+        dateISO,
+        type: "REST",
+        action: "rest_day",
+        reason: "Jour de repos fixe de fin de quinzaine.",
+      });
+      continue;
+    }
+
+    let dayRole = "Z2";
+    if (profile === "WAVE_3D") {
+      const m = i % 3;
+      dayRole = m === 0 ? "KEY" : m === 1 ? "Z2" : "VOL";
+    } else if (profile === "WAVE_4D") {
+      const m = i % 4;
+      dayRole = m === 0 ? "KEY" : m === 1 ? "Z2_KBOX" : m === 2 ? "VOL" : "REC";
+    } else {
+      // POLARIZED_Q : J0..J5 Q1 Intensité/Force, J6..J11 Q2 Volume/Durabilité
+      dayRole = i < 6 ? (i % 2 === 0 ? "KEY" : "Z2_KBOX") : i % 2 === 0 ? "VOL" : "Z2";
+    }
+
+    // 1. Séance endurance principale
+    if (dayRole === "KEY") {
+      placed.keys += 1;
+      pushEv(dateISO, "key-am", {
+        category: "WORKOUT",
+        type: "Ride",
+        kind: "KEY_RIDE",
+        intensityTier: 3,
+        name: "Séance Clé SV2+/VO2",
+        durationMin: 75,
+        icu_training_load: 90,
+        time: "08:00:00",
+      });
+    } else if (dayRole === "VOL") {
+      pushEv(dateISO, "vol", {
+        category: "WORKOUT",
+        type: "Ride",
+        kind: "Z1_Z2_RIDE",
+        intensityTier: 1,
+        name: "Volume Foncier Z1/Z2",
+        durationMin: 150,
+        icu_training_load: 110,
+        time: "09:00:00",
+      });
+    } else {
+      pushEv(dateISO, "z2", {
+        category: "WORKOUT",
+        type: "Ride",
+        kind: "Z1_Z2_RIDE",
+        intensityTier: 1,
+        name: dayRole === "REC" ? "Récupération Active Z1" : "Foncier Z2",
+        durationMin: dayRole === "REC" ? 45 : 75,
+        icu_training_load: dayRole === "REC" ? 28 : 55,
+        time: "09:00:00",
+      });
+    }
+
+    // 2. Leviers kBox, RMT, CWI, Heat, Hypoxia (zéro empilement heat + hypoxia le même jour)
+    let hasKboxToday = false;
+    const canKboxToday =
+      placed.kbox < basket.targets.kbox &&
+      ((profile === "WAVE_3D" && dayRole === "KEY" && !wbltAlert) ||
+        (profile !== "WAVE_3D" && dayRole === "Z2_KBOX"));
+    if (canKboxToday) {
+      placed.kbox += 1;
+      hasKboxToday = true;
+      pushEv(dateISO, "kbox-pm", {
+        category: "WORKOUT",
+        type: "WeightTraining",
+        kind: "KBOX_HEAVY",
+        isEccentricKbox: true,
+        intensityTier: 0,
+        name: "kBox4 Force Excentrique",
+        durationMin: 40,
+        icu_training_load: 33,
+        time: "17:30:00",
+      });
+    }
+
+    if (placed.rmt < basket.targets.rmt && (dayRole === "Z2" || dayRole === "REC")) {
+      placed.rmt += 1;
+      pushEv(dateISO, "rmt", {
+        category: "NOTE",
+        kind: "RMT_ISOCAPNIC",
+        name: "[PROTOCOLE] RMT Isocapnic VIH",
+        time: "16:00:00",
+      });
+    }
+
+    if (placed.cwi < basket.targets.cwi && !hasKboxToday && (dayRole === "KEY" || dayRole === "VOL" || dayRole === "Z2")) {
+      placed.cwi += 1;
+      pushEv(dateISO, "cwi", {
+        category: "NOTE",
+        kind: "CWI_COLD",
+        name: "[PROTOCOLE] Froid CWI",
+        time: "19:00:00",
+      });
+    }
+
+    // Zéro empilement heat + hypoxia le même jour : alternance stricte
+    let hasThermalToday = false;
+    if (placed.heat < basket.targets.heat && (dayRole === "Z2" || dayRole === "VOL") && i % 2 === 0) {
+      placed.heat += 1;
+      hasThermalToday = true;
+      pushEv(dateISO, "heat", {
+        category: "NOTE",
+        kind: "HEAT_CORE",
+        name: "[PROTOCOLE] Chaleur CORE",
+        time: "14:00:00",
+      });
+    }
+    if (!hasThermalToday && placed.hypoxia < basket.targets.hypoxia && (dayRole === "Z2" || dayRole === "Z2_KBOX" || dayRole === "REC")) {
+      placed.hypoxia += 1;
+      pushEv(dateISO, "hypoxia", {
+        category: "NOTE",
+        kind: "HYPOXIA",
+        name: "[PROTOCOLE] Hypoxie",
+        time: "14:00:00",
+      });
+    }
+  }
+
+  const totalMinutes = sessions
+    .filter((s) => s.category === "WORKOUT")
+    .reduce((acc, s) => acc + (s.durationMin ?? 0), 0);
+
+  return {
+    horizonType: "QUINZAINE",
+    waveProfile: profile,
+    startDateIso: dates[0],
+    endDateIso: dates[dates.length - 1],
+    dates,
+    sessions,
+    quinzaineBasket: basket,
+    placedCounts: {
+      enduranceHours: Math.round((totalMinutes / 60) * 10) / 10,
+      enduranceHoursTarget: Math.round(weeklyHoursTarget * 2 * 10) / 10,
+      ...placed,
+    },
+    decisionLog,
+  };
+}
