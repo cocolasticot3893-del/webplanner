@@ -99,19 +99,25 @@ function isThermalSession(item) {
 }
 
 function computeActivityWorkKj(act, ftpW) {
+  const sec = Math.max(0, Number(act?.moving_time ?? act?.elapsed_time ?? 0));
+  const physMaxKj =
+    sec > 0 && !isStrengthOrKbox(act)
+      ? Math.round((ftpW * 1.15 * sec) / 1000)
+      : Infinity;
+
   const joules = Number(act?.icu_joules ?? act?.work ?? 0);
   if (Number.isFinite(joules) && joules > 1000) {
     // Certains exports Intervals.icu fournissent `work` déjà en kJ (< 20000) plutôt qu'en Joules
-    return joules > 20000 ? Math.round(joules / 1000) : Math.round(joules);
+    const rawKj = joules > 20000 ? Math.round(joules / 1000) : Math.round(joules);
+    return Math.min(rawKj, physMaxKj);
   }
-  const sec = Math.max(0, Number(act?.moving_time ?? act?.elapsed_time ?? 0));
   if (sec <= 0) return 0;
   if (isStrengthOrKbox(act)) {
     return Math.round((sec / 60) * 4.5);
   }
   const avgW = Number(act?.average_watts ?? act?.icu_weighted_avg_watts ?? 0);
   if (Number.isFinite(avgW) && avgW > 40) {
-    return Math.round((avgW * sec) / 1000);
+    return Math.min(Math.round((avgW * sec) / 1000), physMaxKj);
   }
   const tss = Number(act?.icu_training_load ?? 0);
   const rawIf =
@@ -122,7 +128,41 @@ function computeActivityWorkKj(act, ftpW) {
         : tss > 0
           ? Math.sqrt((tss * 36) / sec)
           : 0.68;
-  return Math.round((ftpW * clamp(rawIf, 0.5, 1.15) * sec) / 1000);
+  return Math.min(
+    Math.round((ftpW * clamp(rawIf, 0.5, 1.15) * sec) / 1000),
+    physMaxKj
+  );
+}
+
+/**
+ * Déduplique les activités d'une même journée (même id ou doublon multi-capteurs
+ * Garmin/Zwift démarré à < 15 min d'écart avec durée similaire ±15 %).
+ */
+function deduplicateDayActivities(activities) {
+  const seenIds = new Set();
+  const kept = [];
+  for (const act of activities) {
+    if (!act || typeof act !== "object") continue;
+    const id = act.id != null ? String(act.id).trim() : "";
+    if (id && seenIds.has(id)) continue;
+
+    const startMs = Date.parse(String(act.start_date_local ?? act.start_date ?? ""));
+    const durSec = Math.max(0, Number(act.moving_time ?? act.elapsed_time ?? 0));
+    const isDuplicateSlot = kept.some((prev) => {
+      const prevStartMs = Date.parse(String(prev.start_date_local ?? prev.start_date ?? ""));
+      const prevDurSec = Math.max(0, Number(prev.moving_time ?? prev.elapsed_time ?? 0));
+      if (!Number.isFinite(startMs) || !Number.isFinite(prevStartMs)) return false;
+      const closeStart = Math.abs(startMs - prevStartMs) <= 15 * 60 * 1000;
+      const maxDur = Math.max(durSec, prevDurSec, 1);
+      const similarDur = Math.abs(durSec - prevDurSec) / maxDur <= 0.15;
+      return closeStart && similarDur;
+    });
+    if (isDuplicateSlot) continue;
+
+    if (id) seenIds.add(id);
+    kept.push(act);
+  }
+  return kept;
 }
 
 function computePlannedSessionWorkKj(session, ftpW) {
@@ -217,8 +257,10 @@ export function computeWeeklyNutritionPlan({
         String(s?.date ?? s?.start_date_local ?? "").slice(0, 10) === dateIso &&
         s?.category !== "NOTE"
     );
-    const completedOnDay = actList.filter(
-      (a) => String(a?.start_date_local ?? a?.start_date ?? "").slice(0, 10) === dateIso
+    const completedOnDay = deduplicateDayActivities(
+      actList.filter(
+        (a) => String(a?.start_date_local ?? a?.start_date ?? "").slice(0, 10) === dateIso
+      )
     );
 
     let source = "planned";

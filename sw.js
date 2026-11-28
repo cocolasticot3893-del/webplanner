@@ -4,7 +4,7 @@
  * Network-Only strict sur Intervals.icu, Gemini API et Google Apps Script.
  */
 
-const CACHE_NAME = "webplanner-v4.4";
+const CACHE_NAME = "webplanner-v4.5";
 
 const PRECACHE_ASSETS = [
   "./",

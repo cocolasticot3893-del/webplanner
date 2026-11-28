@@ -463,4 +463,34 @@ describe("nutritionEngine.js — Fuel for the Work Required 24h Pesco-Végétari
     assert.ok(tue.workKj >= 2000 && tue.workKj <= 3400, `workKj hors bornes: ${tue.workKj}`);
     assert.ok(tue.tdeeKcal >= 4300 && tue.tdeeKcal <= 5700, `tdeeKcal hors bornes: ${tue.tdeeKcal}`);
   });
+
+  it("déduplique les doublons multi-capteurs (Garmin + Zwift) le même jour pour éviter un TDEE ~6974 kcal", () => {
+    const plan = computeWeeklyNutritionPlan({
+      weekKey: "2026-W48",
+      todayIso: "2026-11-28",
+      athleteProfile: { weightKg: 70, ftpW: 300 },
+      completedActivities: [
+        {
+          id: "garmin_1",
+          start_date_local: "2026-11-28T09:00:00",
+          type: "Ride",
+          moving_time: 12000,
+          icu_joules: 2339000,
+          icu_training_load: 154,
+        },
+        {
+          id: "zwift_1",
+          start_date_local: "2026-11-28T09:02:00",
+          type: "VirtualRide",
+          moving_time: 12060,
+          icu_joules: 2339000,
+          icu_training_load: 154,
+        },
+      ],
+    });
+    const sat = plan.days.find((d) => d.date === "2026-11-28");
+    assert.ok(sat);
+    assert.equal(sat.workKj, 2339);
+    assert.ok(sat.tdeeKcal < 5000, `TDEE doublé inattendu: ${sat.tdeeKcal}`);
+  });
 });
