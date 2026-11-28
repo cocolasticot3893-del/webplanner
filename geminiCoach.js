@@ -116,10 +116,18 @@ export function scoreGeminiModel(modelId) {
  * @returns {Promise<Array<{ id: string, displayName: string, score: number }>>}
  */
 export async function fetchAvailableGeminiModels(
-  apiKey,
-  { signal, fetchImpl = globalThis.fetch } = {}
+  apiKeyOrOptions,
+  options = {}
 ) {
-  const cleanKey = typeof apiKey === "string" ? apiKey.trim() : "";
+  const isObj =
+    apiKeyOrOptions &&
+    typeof apiKeyOrOptions === "object" &&
+    !Array.isArray(apiKeyOrOptions);
+  const rawKey = isObj ? apiKeyOrOptions.apiKey : apiKeyOrOptions;
+  const { signal, fetchImpl = globalThis.fetch } = isObj
+    ? apiKeyOrOptions
+    : options;
+  const cleanKey = typeof rawKey === "string" ? rawKey.trim() : "";
   if (!cleanKey || typeof fetchImpl !== "function") {
     return [];
   }

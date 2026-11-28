@@ -3891,7 +3891,7 @@ function bindEvents() {
     }
     try {
       if (outEl) outEl.textContent = "Interrogation API Gemini…";
-      const models = await fetchAvailableGeminiModels({ apiKey: rawKey });
+      const models = await fetchAvailableGeminiModels(rawKey);
       const sel = document.getElementById("vault-llm-model-select");
       if (sel) {
         const existing = new Set(Array.from(sel.options).map((o) => o.value));
@@ -3907,7 +3907,7 @@ function bindEvents() {
       if (outEl) {
         outEl.textContent =
           models.length > 0
-            ? `Modèles détectés (${models.length}) : ${models.slice(0, 4).map((m) => m.id).join(", ")}`
+            ? `Modèles détectés (${models.length}) : ${models.slice(0, 6).map((m) => m.id).join(", ")}`
             : "Aucun modèle compatible generateContent détecté.";
       }
     } catch (err) {

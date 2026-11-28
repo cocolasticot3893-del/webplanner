@@ -1250,3 +1250,50 @@ select::-ms-expand {
     min-height: 48px;
   }
 }
+
+.vault-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.vault-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.vault-sublabel {
+  margin: 14px 0 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-hairline);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-secondary);
+}
+
+.vault-details {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.vault-details > summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  list-style: none;
+}
+
+.vault-details > summary:hover {
+  color: var(--text-primary);
+}
+
+.vault-details-body {
+  margin-top: 12px;
+}
