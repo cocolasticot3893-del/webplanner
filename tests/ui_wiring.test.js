@@ -158,4 +158,16 @@ describe("WebPlanner PWA — câblage ESM, Service Worker et sécurité DOM/CSP"
       assert.ok(html.includes(`id="${id}"`), `ID Lot C/3/4 manquant dans index.html : ${id}`);
     }
   });
+
+  it("Lot 3A — bouton unique Aide dans le header, aucun bouton externe Gemini, modale fermée par défaut", () => {
+    const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+    const widgetJs = readFileSync(new URL("../gemini-help-widget.js", import.meta.url), "utf8");
+
+    assert.ok(html.includes('id="open-help-btn"'), "Bouton unique Aide manquant dans index.html");
+    assert.equal(widgetJs.includes('class="ghw-fab ghw-fab--gemini"'), false, "Le bouton externe Gemini doit être supprimé");
+    assert.equal(widgetJs.includes('<div class="ghw-dock">'), false, "Le dock flottant externe doit être supprimé");
+    assert.ok(widgetJs.includes('class="ghw-modal" role="dialog" aria-modal="true" aria-label="Manuel d\\\'utilisation" hidden>'), "La modale Aide doit être fermée (hidden) par défaut");
+    assert.ok(widgetJs.includes('class="ghw-drawer" role="dialog" aria-modal="true" aria-label="Chat Gemini" hidden>'), "Le tiroir Gemini doit être fermé (hidden) par défaut");
+    assert.ok(widgetJs.includes('data-action="open-chat"'), "L'accès Gemini interne dans la modale doit rester présent");
+  });
 });

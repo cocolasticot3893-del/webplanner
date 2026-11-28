@@ -50,6 +50,180 @@ const PRIORS = Object.freeze({
   PhysicalCap: { sign: 1, mu0: 4.0, sigma0: 1.2, floor: 0.5 },
 });
 
+export const INTERFERENCE_MATRIX = Object.freeze({
+  KEY_RIDE_LOW_KJ_TO_KBOX_HEAVY: Object.freeze({
+    from: "KEY_RIDE",
+    to: "KBOX_HEAVY",
+    minHours: 4.5,
+    maxWorkKj: 3000,
+    requiresWbltGreen: true,
+    profile: "PROFIL_A",
+  }),
+  KEY_RIDE_HIGH_KJ_OR_WBLT_TO_KBOX_HEAVY: Object.freeze({
+    from: "KEY_RIDE",
+    to: "KBOX_HEAVY",
+    minHours: 18,
+    minWorkKj: 3000,
+    profile: "PROFIL_B",
+    fallbackMode: "Overcoming Isometrics 4x6s / kBox OTG",
+  }),
+  Z1_Z2_RIDE_TO_KBOX_HEAVY: Object.freeze({
+    from: "Z1_Z2_RIDE",
+    to: "KBOX_HEAVY",
+    minHours: 3,
+    maxWorkKj: 2500,
+    profile: "PROFIL_A",
+  }),
+  KBOX_HEAVY_TO_KEY_OR_RUN: Object.freeze({
+    from: "KBOX_HEAVY",
+    to: "KEY_RIDE_OR_RUN",
+    minHours: 30,
+    targetHours: 36,
+    strict: true,
+  }),
+  KBOX_HEAVY_TO_CWI_COLD: Object.freeze({
+    from: "KBOX_HEAVY",
+    to: "CWI_COLD",
+    minHours: 6,
+    targetHours: 15,
+    fallbackMode: "Dive Reflex / KAATSU",
+  }),
+  CWI_COLD_TO_KBOX_OR_SPRINT: Object.freeze({
+    from: "CWI_COLD",
+    to: "KBOX_HEAVY_OR_SPRINT",
+    minHours: 1.5,
+  }),
+  RMT_K5_MAX_TO_KEY_RIDE: Object.freeze({
+    from: "RMT_K5_MAX",
+    to: "KEY_RIDE",
+    minHours: 2,
+    fallbackMode: "PAP 10 min",
+  }),
+  KEY_RIDE_TO_RMT_ISOCAPNIC: Object.freeze({
+    from: "KEY_RIDE",
+    to: "RMT_ISOCAPNIC",
+    minHours: 18,
+    z2Only: true,
+    minHoursBeforeSleep: 3,
+  }),
+  HEAT_OR_HYPOXIA_TO_CWI_COLD: Object.freeze({
+    from: "HEAT_OR_HYPOXIA",
+    to: "CWI_COLD",
+    minHours: 4,
+  }),
+});
+
+/**
+ * Évalue la contrainte d'interférence asymétrique directionnelle A -> B (hB >= hA).
+ * @param {{ kind: string, h: number, workKj?: number }} evA
+ * @param {{ kind: string, h: number }} evB
+ * @param {{ wbltAlert?: boolean }} [ctx]
+ */
+export function evaluateDirectionalInterference(evA, evB, ctx = {}) {
+  const deltaH = evB.h - evA.h;
+  if (deltaH < 0) {
+    return evaluateDirectionalInterference(evB, evA, ctx);
+  }
+  const wbltAlert = Boolean(ctx?.wbltAlert);
+  const workKj = finiteOrNull(evA.workKj) ?? 1500;
+
+  if (evA.kind === "KEY_RIDE" && evB.kind === "KBOX_HEAVY") {
+    const highFatigue = workKj > 3000 || wbltAlert;
+    const rule = highFatigue
+      ? INTERFERENCE_MATRIX.KEY_RIDE_HIGH_KJ_OR_WBLT_TO_KBOX_HEAVY
+      : INTERFERENCE_MATRIX.KEY_RIDE_LOW_KJ_TO_KBOX_HEAVY;
+    const allowed = deltaH >= rule.minHours;
+    return {
+      allowed,
+      minHours: rule.minHours,
+      actualHours: Math.round(deltaH * 100) / 100,
+      profile: rule.profile,
+      degradedMode: !allowed && highFatigue ? rule.fallbackMode : null,
+      rule: highFatigue ? "KEY_RIDE_HIGH_KJ_OR_WBLT_TO_KBOX_HEAVY" : "KEY_RIDE_LOW_KJ_TO_KBOX_HEAVY",
+    };
+  }
+  if (evA.kind === "Z1_Z2_RIDE" && evB.kind === "KBOX_HEAVY") {
+    const minHours = workKj > 2500 ? 6 : INTERFERENCE_MATRIX.Z1_Z2_RIDE_TO_KBOX_HEAVY.minHours;
+    return {
+      allowed: deltaH >= minHours,
+      minHours,
+      actualHours: Math.round(deltaH * 100) / 100,
+      profile: "PROFIL_A",
+      degradedMode: null,
+      rule: "Z1_Z2_RIDE_TO_KBOX_HEAVY",
+    };
+  }
+  if (evA.kind === "KBOX_HEAVY" && (evB.kind === "KEY_RIDE" || evB.kind === "RUN_TRAIL")) {
+    const rule = INTERFERENCE_MATRIX.KBOX_HEAVY_TO_KEY_OR_RUN;
+    return {
+      allowed: deltaH >= rule.minHours,
+      minHours: rule.minHours,
+      actualHours: Math.round(deltaH * 100) / 100,
+      profile: "STRICT_ECCENTRIC",
+      degradedMode: null,
+      rule: "KBOX_HEAVY_TO_KEY_OR_RUN",
+    };
+  }
+  if (evA.kind === "KBOX_HEAVY" && evB.kind === "CWI_COLD") {
+    const rule = INTERFERENCE_MATRIX.KBOX_HEAVY_TO_CWI_COLD;
+    const allowed = deltaH >= rule.minHours;
+    return {
+      allowed,
+      minHours: rule.minHours,
+      actualHours: Math.round(deltaH * 100) / 100,
+      profile: "MTORC1_GUARD",
+      degradedMode: allowed ? null : rule.fallbackMode,
+      rule: "KBOX_HEAVY_TO_CWI_COLD",
+    };
+  }
+  if (evA.kind === "CWI_COLD" && (evB.kind === "KBOX_HEAVY" || evB.kind === "SPRINT")) {
+    const rule = INTERFERENCE_MATRIX.CWI_COLD_TO_KBOX_OR_SPRINT;
+    return {
+      allowed: deltaH >= rule.minHours,
+      minHours: rule.minHours,
+      actualHours: Math.round(deltaH * 100) / 100,
+      profile: "THERMAL_GUARD",
+      degradedMode: null,
+      rule: "CWI_COLD_TO_KBOX_OR_SPRINT",
+    };
+  }
+  if (evA.kind === "RMT_K5_MAX" && evB.kind === "KEY_RIDE") {
+    const rule = INTERFERENCE_MATRIX.RMT_K5_MAX_TO_KEY_RIDE;
+    const allowed = deltaH >= rule.minHours;
+    return {
+      allowed,
+      minHours: rule.minHours,
+      actualHours: Math.round(deltaH * 100) / 100,
+      profile: "RMT_GUARD",
+      degradedMode: allowed ? null : rule.fallbackMode,
+      rule: "RMT_K5_MAX_TO_KEY_RIDE",
+    };
+  }
+  if (evA.kind === "KEY_RIDE" && evB.kind === "RMT_ISOCAPNIC") {
+    const rule = INTERFERENCE_MATRIX.KEY_RIDE_TO_RMT_ISOCAPNIC;
+    return {
+      allowed: deltaH >= rule.minHours,
+      minHours: rule.minHours,
+      actualHours: Math.round(deltaH * 100) / 100,
+      profile: "RMT_ISOCAPNIC_Z2",
+      degradedMode: null,
+      rule: "KEY_RIDE_TO_RMT_ISOCAPNIC",
+    };
+  }
+  if (evA.kind === "HEAT_OR_HYPOXIA" && evB.kind === "CWI_COLD") {
+    const rule = INTERFERENCE_MATRIX.HEAT_OR_HYPOXIA_TO_CWI_COLD;
+    return {
+      allowed: deltaH >= rule.minHours,
+      minHours: rule.minHours,
+      actualHours: Math.round(deltaH * 100) / 100,
+      profile: "HEAT_ADAPT_GUARD",
+      degradedMode: null,
+      rule: "HEAT_OR_HYPOXIA_TO_CWI_COLD",
+    };
+  }
+  return { allowed: true, minHours: 0, actualHours: deltaH, profile: "NONE", degradedMode: null, rule: null };
+}
+
 function clip(val, min, max) {
   return Math.min(max, Math.max(min, val));
 }
@@ -1705,6 +1879,17 @@ export function allocateWeeklyPlan(input) {
   const lockedConflicts = [];
   const decisionLog = [];
 
+  const wbltAlert = Boolean(priorContext?.wbltAlert);
+  const estimateWorkKj = (durMin, tier) => {
+    const rate = tier === 3 ? 14 : tier === 2 ? 12 : 10;
+    return Math.round((finiteOrNull(durMin) ?? 60) * rate);
+  };
+  const checkKeyKboxAllowed = (hKey, keyWorkKj, hKbox) => {
+    const evKey = { kind: "KEY_RIDE", h: hKey, workKj: keyWorkKj };
+    const evKbox = { kind: "KBOX_HEAVY", h: hKbox };
+    return evaluateDirectionalInterference(evKey, evKbox, { wbltAlert });
+  };
+
   for (const ev of Array.isArray(lockedEvents) ? lockedEvents : []) {
     if (!ev || typeof ev !== "object") continue;
     const ds = dayState[ev.dayIndex];
@@ -2031,7 +2216,13 @@ export function allocateWeeklyPlan(input) {
         const { dur, tss } = resolveKeyPlan(item, ds, remMinArr[dIdx]);
         if (tssUsedArr[dIdx] + tss > dailyTssCap) continue;
         if (btKeyHours.some((kh) => Math.abs(h - kh) < 48)) continue;
-        if (item.tier === 3 && btKboxHours.some((kb) => Math.abs(h - kb) < 36)) continue;
+        const candWorkKj = estimateWorkKj(dur, item.tier);
+        if (
+          item.tier === 3 &&
+          btKboxHours.some((kb) => !checkKeyKboxAllowed(h, candWorkKj, kb).allowed)
+        ) {
+          continue;
+        }
 
         const minKeyGap = btKeyHours.length
           ? Math.min(72, ...btKeyHours.map((kh) => Math.abs(h - kh)))
@@ -2088,7 +2279,11 @@ export function allocateWeeklyPlan(input) {
         }
         if (remMinArr[dIdx] < 40) continue;
         const h = absHour(ds.dayIndex, ds.startHour, ds.startMinute);
-        if (btTier3Hours.some((t3) => Math.abs(h - t3) < 36)) continue;
+        if (
+          btTier3Hours.some((t3) => !checkKeyKboxAllowed(t3, 1200, h).allowed)
+        ) {
+          continue;
+        }
         if (btKboxHours.some((kb) => Math.abs(h - kb) < 48)) continue;
 
         const minT3Gap = btTier3Hours.length
@@ -2547,8 +2742,21 @@ export function generateWeeklyDraft({
   distributionMode = "TIZ",
   modelType = "POLARIZED",
   priorContext = {},
+  todayIso = null,
 } = {}) {
   const weekDates = resolveIsoWeekDates(weekIso);
+  const safeTodayIso =
+    typeof todayIso === "string" && /^\d{4}-\d{2}-\d{2}$/.test(todayIso.slice(0, 10))
+      ? todayIso.slice(0, 10)
+      : null;
+  const isPartialCurrentWeek = Boolean(
+    safeTodayIso &&
+      safeTodayIso > weekDates[0] &&
+      safeTodayIso <= weekDates[6]
+  );
+  const remainingDaysCount = isPartialCurrentWeek
+    ? weekDates.filter((d) => d >= safeTodayIso).length
+    : 7;
   const blockRun = Boolean(readinessResult?.gates?.blockRunAndPlyo);
   const ankleStop = readinessResult?.gates?.ankle === "ANKLE_WBLT_STOP";
   const ankleWarn = readinessResult?.gates?.ankle === "ANKLE_WBLT_WARNING";
@@ -2612,11 +2820,13 @@ export function generateWeeklyDraft({
         : idx >= 5
           ? 150
           : 75;
+    const isPastDay = Boolean(isPartialCurrentWeek && dateISO < safeTodayIso);
     return {
       dayIndex: idx,
       dateISO,
-      maxMinutes:
-        availMin !== null
+      maxMinutes: isPastDay
+        ? 0
+        : availMin !== null
           ? clip(Math.round(availMin), 0, 1440)
           : defaultMaxMin,
       allowedSports: [...new Set(allowedSports)],
@@ -2967,9 +3177,26 @@ export function generateWeeklyDraft({
     }
   }
 
-  const plannedHours =
-    Math.round((solved.summary.totalMinutes / 60) * 10) / 10;
-  const plannedTss = solved.summary.totalTss;
+  const workoutSessions = sessions.filter(
+    (s) => String(s.category ?? "").toUpperCase() !== "NOTE"
+  );
+  const finalTotalMinutes = workoutSessions.reduce(
+    (acc, s) => acc + Math.round(finiteOrNull(s.durationMin) ?? 0),
+    0
+  );
+  const finalTotalTss = workoutSessions.reduce(
+    (acc, s) => acc + Math.round(finiteOrNull(s.icu_training_load) ?? 0),
+    0
+  );
+  const dailyFinalTss = weekDates.map((dIso) =>
+    workoutSessions
+      .filter((s) => String(s.date ?? s.start_date_local ?? "").slice(0, 10) === dIso)
+      .reduce((acc, s) => acc + Math.round(finiteOrNull(s.icu_training_load) ?? 0), 0)
+  );
+  const finalFoster = computeFosterMonotonyStrain(dailyFinalTss);
+
+  const plannedHours = Math.round((finalTotalMinutes / 60) * 10) / 10;
+  const plannedTss = finalTotalTss;
   const baselineHours =
     finiteOrNull(normResolvedFp?.weeklyHoursAvg) ??
     finiteOrNull(trajectoryContext?.evolutionDelta?.baselineHours) ??
@@ -3029,6 +3256,11 @@ export function generateWeeklyDraft({
     sessions,
     summary: {
       ...solved.summary,
+      totalTss: finalTotalTss,
+      totalMinutes: finalTotalMinutes,
+      fosterMonotony: finalFoster.fosterMonotony,
+      fosterStrain: finalFoster.fosterStrain,
+      monotonyAlert: finalFoster.monotonyAlert,
       baselineComparison,
       blueprintTransfer,
     },

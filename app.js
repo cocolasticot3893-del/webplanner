@@ -218,6 +218,14 @@ function formatLocalYmd(dateObj = new Date()) {
   return `${y}-${m}-${day}`;
 }
 
+function formatFrDayMonth(isoDate) {
+  const s = String(isoDate ?? "").slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    return `${s.slice(8, 10)}/${s.slice(5, 7)}`;
+  }
+  return s;
+}
+
 function addDaysYmd(ymd, deltaDays) {
   const d = new Date(`${ymd}T00:00:00Z`);
   d.setUTCDate(d.getUTCDate() + deltaDays);
@@ -1165,17 +1173,20 @@ function renderTodayNutritionPanel() {
   tierBadge.textContent = `${day.tierLabel}${day.nextDayPreloadBonus ? " · Bonus J+1" : ""}`;
 
   const macroCells = [
-    ["Glucides", `${day.carbsG} g (${day.carbsPerKg} g/kg)`],
-    ["Protéines", `${day.proteinG} g (${day.proteinPerKg} g/kg)`],
-    ["Lipides", `${day.fatG} g (${day.fatPerKg} g/kg)`],
-    ["Énergie 24h", `${day.targetIntakeKcal} kcal (TDEE ${day.tdeeKcal})`],
-    ["Hydratation", `${day.waterLiters} L`],
-    ["Sodium", `${day.sodiumMg} mg`],
+    ["Glucides", `${day.carbsG} g`, `${day.carbsPerKg} g/kg`],
+    ["Protéines", `${day.proteinG} g`, `${day.proteinPerKg} g/kg`],
+    ["Lipides", `${day.fatG} g`, `${day.fatPerKg} g/kg`],
+    ["Énergie 24h", `${day.targetIntakeKcal} kcal`, `TDEE ${day.tdeeKcal} kcal`],
+    ["Hydratation", `${day.waterLiters} L`, null],
+    ["Sodium", `${day.sodiumMg} mg`, null],
   ];
   macrosEl.replaceChildren(
-    ...macroCells.map(([lbl, val]) => {
+    ...macroCells.map(([lbl, mainVal, detailVal]) => {
       const cell = el("div", "subscore-cell");
-      cell.append(el("span", "metric-label", lbl), el("strong", "kpi-val", val));
+      cell.append(el("span", "metric-label", lbl), el("strong", "kpi-val", mainVal));
+      if (detailVal) {
+        cell.append(el("span", "muted-text kpi-sub", detailVal));
+      }
       return cell;
     })
   );
@@ -1427,7 +1438,7 @@ function renderWeeklyNutritionPanel() {
             ? "Ajusté"
             : "Prévu";
     const cells = [
-      [`${dayName.slice(0, 3)} ${d.date.slice(5)}`, "Jour", false],
+      [`${dayName.slice(0, 3)} ${formatFrDayMonth(d.date)}`, "Jour", false],
       [sourceLbl, "Source", false],
       [`${d.tierLabel}${d.nextDayPreloadBonus ? " (+J+1)" : ""}`, "Typologie", false],
       [`${d.workKj} kJ`, "Travail kJ", true],
@@ -1658,7 +1669,7 @@ function renderWeekTab() {
 
     const head = el("div", "day-col-head");
     head.append(
-      el("span", "day-col-title", `${DAY_LABELS[DAY_KEYS[idx]]} ${dateIso.slice(5)}`),
+      el("span", "day-col-title", `${DAY_LABELS[DAY_KEYS[idx]]} ${formatFrDayMonth(dateIso)}`),
       el("span", "day-col-meta", `${Math.round(dayTss)} TSS`)
     );
     col.append(head);
@@ -2925,6 +2936,10 @@ function bindEvents() {
     document.getElementById("pwa-install-btn").hidden = true;
   });
 
+  document.getElementById("open-help-btn")?.addEventListener("click", () => {
+    globalThis.GeminiHelpWidget?.openHelp();
+  });
+
   document.getElementById("outbox-flush-btn")?.addEventListener("click", async () => {
     const apiKey = state.vault.INTERVALS_API_KEY;
     if (!apiKey) {
@@ -3099,6 +3114,7 @@ function bindEvents() {
       overrideModelType: state.weekModelOverridden,
       distributionMode,
       modelType,
+      todayIso: state.todayIso,
     });
     state.weeklyDraft = state.demoMode ? draft : await saveWeeklyDraft(draft);
     state.reoptimizeSummary = null;

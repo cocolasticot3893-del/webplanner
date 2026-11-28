@@ -2,10 +2,12 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  INTERFERENCE_MATRIX,
   allocateWeeklyPlan,
   computeDecoupledAcwr,
   computeFosterMonotonyStrain,
   computeMultidimensionalReadiness,
+  evaluateDirectionalInterference,
   generateWeeklyDraft,
   recalibrateDraftForToday,
 } from "../plannerEngine.js";
@@ -43,38 +45,36 @@ function makeMulberry32(seed) {
 }
 
 describe("Lot 2A — solveur combinatoire exact, unification horaire, constraintAudit & decisionLog", () => {
-  it("évalue la frontière exacte 36h00 vs 35h30 à la minute près (startMinute)", () => {
-    // Locked SV2+ le lundi à 08:30 (h = 8.5).
-    // Mardi seul créneau kBox possible à 20:00 (h = 24 + 20 = 44.0 => écart = 35.5h < 36h -> interdit)
-    const days35h30 = makeBaseDays({
-      0: { startHourDefault: 8, maxMinutes: 120, availableEquipment: [] },
-      1: { startHourDefault: 20, maxMinutes: 90, allowedSports: ["WeightTraining"], availableEquipment: ["kbox"] },
+  it("évalue la frontière exacte 30h00 vs 29h30 (kBox -> SV2+) à la minute près (startMinute)", () => {
+    // Locked kBox le lundi à 14:30 (h = 14.5).
+    // Mardi seul créneau SV2+ possible à 20:00 (h = 24 + 20 = 44.0 => écart = 29.5h < 30h -> interdit)
+    const days29h30 = makeBaseDays({
+      0: { startHourDefault: 14, maxMinutes: 120, allowedSports: ["WeightTraining"], availableEquipment: ["kbox"] },
+      1: { startHourDefault: 20, maxMinutes: 90, allowedSports: ["Ride"], availableEquipment: [] },
       2: { maxMinutes: 0, availableEquipment: [] },
       3: { maxMinutes: 0, availableEquipment: [] },
       4: { maxMinutes: 0, availableEquipment: [] },
       5: { maxMinutes: 0, availableEquipment: [] },
       6: { maxMinutes: 0, availableEquipment: [] },
     });
-    const res35h30 = allocateWeeklyPlan({
-      targets: { tssTarget: 120, durationMinTarget: 120, kboxCount: 1, minRestDays: 0, maxAllowedIntensityTier: 3 },
-      days: days35h30,
+    const res29h30 = allocateWeeklyPlan({
+      targets: { tssTarget: 150, durationMinTarget: 120, kboxCount: 1, minRestDays: 0, maxAllowedIntensityTier: 3, zoneRatio: [0.8, 0.0, 0.2] },
+      days: days29h30,
       lockedEvents: [
-        { dayIndex: 0, type: "KEY_Z3", sport: "Ride", intensityTier: 3, durationMin: 60, tss: 75, startHour: 8, startMinute: 30 },
+        { dayIndex: 0, type: "KBOX_STRENGTH", sport: "WeightTraining", intensityTier: 0, isEccentricKbox: true, durationMin: 45, tss: 33, startHour: 14, startMinute: 30 },
       ],
     });
-    assert.equal(res35h30.summary.kboxPlaced, 0);
-    assert.ok(res35h30.constraintAudit.violations.some((v) => v.rule === "KBOX_QUOTA"));
+    assert.equal(res29h30.summary.keysPlaced, 0);
 
-    // Même verrou à 08:00 (h = 8.0) => écart = 36.0h exact -> kBox autorisée !
-    const res36h00 = allocateWeeklyPlan({
-      targets: { tssTarget: 120, durationMinTarget: 120, kboxCount: 1, minRestDays: 0, maxAllowedIntensityTier: 3 },
-      days: days35h30,
+    // Même verrou kBox à 14:00 (h = 14.0) => écart = 30.0h exact -> SV2+ autorisée !
+    const res30h00 = allocateWeeklyPlan({
+      targets: { tssTarget: 150, durationMinTarget: 120, kboxCount: 1, minRestDays: 0, maxAllowedIntensityTier: 3, zoneRatio: [0.8, 0.0, 0.2] },
+      days: days29h30,
       lockedEvents: [
-        { dayIndex: 0, type: "KEY_Z3", sport: "Ride", intensityTier: 3, durationMin: 60, tss: 75, startHour: 8, startMinute: 0 },
+        { dayIndex: 0, type: "KBOX_STRENGTH", sport: "WeightTraining", intensityTier: 0, isEccentricKbox: true, durationMin: 45, tss: 33, startHour: 14, startMinute: 0 },
       ],
     });
-    assert.equal(res36h00.summary.kboxPlaced, 1);
-    assert.equal(res36h00.constraintAudit.violations.filter((v) => v.rule === "KBOX_QUOTA").length, 0);
+    assert.equal(res30h00.summary.keysPlaced, 1);
   });
 
   it("empêche une séance KEY_Z3 d'affamer le dernier créneau kBox admissible (backtracking)", () => {
@@ -264,10 +264,18 @@ describe("Lot 2A — solveur combinatoire exact, unification horaire, constraint
         for (const kb of allKbox) {
           for (const t3 of allTier3) {
             if (kb.locked && t3.locked) continue;
-            assert.ok(
-              Math.abs(kb.h - t3.h) >= 36 - 1e-6,
-              `Semaine ${w}: écart kBox/SV2+ < 36h`
-            );
+            const delta = t3.h - kb.h;
+            if (delta >= 0) {
+              assert.ok(
+                delta >= 30 - 1e-6,
+                `Semaine ${w}: écart kBox->SV2+ < 30h (${delta}h)`
+              );
+            } else {
+              assert.ok(
+                -delta >= 4.5 - 1e-6,
+                `Semaine ${w}: écart SV2+->kBox < 4.5h (${-delta}h)`
+              );
+            }
           }
         }
       }
@@ -346,5 +354,72 @@ describe("Lot 2A — solveur combinatoire exact, unification horaire, constraint
     assert.ok(rDegraded.subScores.snc < rWith.subScores.snc);
     assert.equal(rNull.subScores.snc, null);
     assert.ok(Number.isFinite(rNull.score));
+  });
+
+  it("Lot 3A — matrice d'interférence asymétrique (4.5h Profil A, 18h >3000kJ, 30h kBox->KEY, modes dégradés)", () => {
+    assert.ok(INTERFERENCE_MATRIX.KEY_RIDE_LOW_KJ_TO_KBOX_HEAVY.minHours === 4.5);
+    // KEY_RIDE <= 3000 kJ & WBLT vert -> KBOX_HEAVY autorisé à 4.5h
+    const profA = evaluateDirectionalInterference(
+      { kind: "KEY_RIDE", h: 8, workKj: 1800 },
+      { kind: "KBOX_HEAVY", h: 12.5 },
+      { wbltAlert: false }
+    );
+    assert.equal(profA.allowed, true);
+    assert.equal(profA.profile, "PROFIL_A");
+
+    // KEY_RIDE > 3000 kJ -> KBOX_HEAVY bloqué < 18h avec mode dégradé
+    const highKj = evaluateDirectionalInterference(
+      { kind: "KEY_RIDE", h: 8, workKj: 3400 },
+      { kind: "KBOX_HEAVY", h: 16 },
+      { wbltAlert: false }
+    );
+    assert.equal(highKj.allowed, false);
+    assert.equal(highKj.minHours, 18);
+    assert.ok(String(highKj.degradedMode).includes("Overcoming Isometrics"));
+
+    // KBOX_HEAVY -> KEY_RIDE bloqué < 30h (strict)
+    const revBlocked = evaluateDirectionalInterference(
+      { kind: "KBOX_HEAVY", h: 18 },
+      { kind: "KEY_RIDE", h: 42 }
+    );
+    assert.equal(revBlocked.allowed, false);
+    assert.equal(revBlocked.minHours, 30);
+
+    // KBOX_HEAVY -> CWI_COLD < 6h -> mode dégradé Dive Reflex / KAATSU
+    const cwiDeg = evaluateDirectionalInterference(
+      { kind: "KBOX_HEAVY", h: 10 },
+      { kind: "CWI_COLD", h: 12 }
+    );
+    assert.equal(cwiDeg.allowed, false);
+    assert.ok(String(cwiDeg.degradedMode).includes("Dive Reflex"));
+  });
+
+  it("Lot 3A — cohérence TSS/Volume unique et génération sur semaine courante partielle", () => {
+    const draft = generateWeeklyDraft({
+      weekIso: "2026-W49",
+      todayIso: "2026-12-05", // Samedi de W49 -> reste Samedi & Dimanche
+      availabilityTemplate: {
+        days: {
+          mon: { availableMinutes: 90, allowedSports: ["Ride"], equipment: { ht: true, kbox: false, outdoor: true } },
+          tue: { availableMinutes: 90, allowedSports: ["Ride"], equipment: { ht: true, kbox: false, outdoor: true } },
+          wed: { availableMinutes: 90, allowedSports: ["Ride"], equipment: { ht: true, kbox: false, outdoor: true } },
+          thu: { availableMinutes: 90, allowedSports: ["Ride"], equipment: { ht: true, kbox: false, outdoor: true } },
+          fri: { availableMinutes: 90, allowedSports: ["Ride"], equipment: { ht: true, kbox: false, outdoor: true } },
+          sat: { availableMinutes: 150, allowedSports: ["Ride"], equipment: { ht: true, kbox: false, outdoor: true } },
+          sun: { availableMinutes: 150, allowedSports: ["Ride"], equipment: { ht: true, kbox: false, outdoor: true } },
+        },
+      },
+      trajectoryContext: { targetWeeklyTss: 420, targetWeeklyMinutes: 420, currentCtl: 55 },
+      readinessResult: { maxAllowedIntensityTier: 3, volumeMultiplier: 1.0 },
+    });
+
+    const workouts = draft.sessions.filter((s) => s.category !== "NOTE");
+    assert.ok(workouts.length > 0, "Doit planifier des séances sur les jours restants");
+    for (const w of workouts) {
+      assert.ok(w.date >= "2026-12-05", `Aucune séance ne doit être dans le passé: ${w.date}`);
+    }
+    const sumTss = workouts.reduce((a, s) => a + Math.round(s.icu_training_load ?? 0), 0);
+    assert.equal(draft.summary.totalTss, sumTss);
+    assert.equal(draft.summary.baselineComparison.plannedTss, sumTss);
   });
 });

@@ -578,29 +578,21 @@
     var existingHost = document.getElementById(HOST_ID);
     if (existingHost) {
       state.host = existingHost;
-      state.shadow = existingHost.shadowRoot || existingHost.attachShadow({ mode: "open" });
+      state.shadow = existingHost;
       state.shadow.innerHTML = "";
     } else {
       state.host = document.createElement("div");
       state.host.id = HOST_ID;
-      state.shadow = state.host.attachShadow({ mode: "open" });
+      state.shadow = state.host;
       document.body.appendChild(state.host);
     }
-
-    var styleEl = document.createElement("style");
-    styleEl.textContent = STYLES;
-    state.shadow.appendChild(styleEl);
 
     var root = document.createElement("div");
     root.className = "ghw-root";
     root.innerHTML =
-      '<div class="ghw-dock">' +
-      '  <button type="button" class="ghw-fab" data-action="open-help" title="Manuel d\'utilisation">❓ Aide</button>' +
-      '  <button type="button" class="ghw-fab ghw-fab--gemini" data-action="open-chat" title="Assistant Gemini">✨ Gemini</button>' +
-      "</div>" +
-      '<div class="ghw-backdrop" data-action="close-all"></div>' +
+      '<div class="ghw-backdrop" data-action="close-all" hidden></div>' +
       /* Modale Aide */
-      '<section class="ghw-modal" role="dialog" aria-modal="true" aria-label="Manuel d\'utilisation">' +
+      '<section class="ghw-modal" role="dialog" aria-modal="true" aria-label="Manuel d\'utilisation" hidden>' +
       '  <header class="ghw-header">' +
       '    <div class="ghw-title-wrap">' +
       '      <h2 class="ghw-title" data-ref="helpTitle"></h2>' +
@@ -629,7 +621,7 @@
       "  </div>" +
       "</section>" +
       /* Panneau Chat Gemini */
-      '<aside class="ghw-drawer" role="dialog" aria-modal="true" aria-label="Chat Gemini">' +
+      '<aside class="ghw-drawer" role="dialog" aria-modal="true" aria-label="Chat Gemini" hidden>' +
       '  <header class="ghw-header">' +
       '    <div class="ghw-title-wrap">' +
       '      <h2 class="ghw-title" data-ref="chatTitle">✨ Gemini</h2>' +
@@ -1157,16 +1149,22 @@
   function openHelp() {
     if (!state.mounted) init({});
     state.activePanel = "help";
+    state.els.backdrop.hidden = false;
     state.els.backdrop.classList.add("is-open");
+    state.els.drawer.hidden = true;
     state.els.drawer.classList.remove("is-open");
+    state.els.modal.hidden = false;
     state.els.modal.classList.add("is-open");
   }
 
   function openChat() {
     if (!state.mounted) init({});
     state.activePanel = "chat";
+    state.els.backdrop.hidden = false;
     state.els.backdrop.classList.add("is-open");
+    state.els.modal.hidden = true;
     state.els.modal.classList.remove("is-open");
+    state.els.drawer.hidden = false;
     state.els.drawer.classList.add("is-open");
     updateKeyButtonStatus();
     setTimeout(function () {
@@ -1178,8 +1176,11 @@
     if (!state.mounted) return;
     state.activePanel = null;
     state.keyDrawerOpen = false;
+    state.els.backdrop.hidden = true;
     state.els.backdrop.classList.remove("is-open");
+    state.els.modal.hidden = true;
     state.els.modal.classList.remove("is-open");
+    state.els.drawer.hidden = true;
     state.els.drawer.classList.remove("is-open");
     state.els.keyDrawer.classList.remove("is-open");
   }

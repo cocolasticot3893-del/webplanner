@@ -743,11 +743,16 @@ describe("Property-Based Fuzzing Déterministe (200 tirages, graine fixe)", () =
       const genT3 = draft.sessions.filter((s) => !s.lockedManual && s.intensityTier === 3);
       for (const kb of genKbox) {
         for (const t3 of genT3) {
-          const dtH =
-            Math.abs(
-              Date.parse(kb.start_date_local) - Date.parse(t3.start_date_local)
-            ) / 3600000;
-          assert.ok(dtH >= 36, `iter ${iter} espacement kBox/tier3 < 36h (${dtH}h)`);
+          const tKb = Date.parse(kb.start_date_local);
+          const tT3 = Date.parse(t3.start_date_local);
+          const dtH = (tT3 - tKb) / 3600000;
+          if (dtH >= 0) {
+            // KBOX_HEAVY -> KEY_RIDE : strict >= 30h
+            assert.ok(dtH >= 30, `iter ${iter} espacement kBox->tier3 < 30h (${dtH}h)`);
+          } else {
+            // KEY_RIDE -> KBOX_HEAVY : asymétrique >= 4.5h (Profil A)
+            assert.ok(-dtH >= 4.5, `iter ${iter} espacement tier3->kBox < 4.5h (${-dtH}h)`);
+          }
         }
       }
 
