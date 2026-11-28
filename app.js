@@ -67,6 +67,12 @@ import {
   reoptimizeRemainingWeek,
   resolveIsoWeekDates,
 } from "./plannerEngine.js";
+import {
+  ECOSYSTEM_LEDGER_KEY,
+  readEcosystemLedger,
+  updateQuinzaineState,
+  updateReadinessFlags,
+} from "./ecosystemLedger.js";
 import { computeWeeklyNutritionPlan } from "./nutritionEngine.js";
 import {
   ARCHETYPES,
@@ -1672,14 +1678,21 @@ function renderWeekTab() {
   renderWeeklyNutritionPanel();
 
   let weekDates = [];
-  try {
-    weekDates = resolveIsoWeekDates(state.weekIso);
-  } catch {
-    weekDates = [];
+  const isQuinzaineActive = Boolean(state.quinzaineDraft?.dates?.length >= 14);
+  if (isQuinzaineActive) {
+    weekDates = state.quinzaineDraft.dates;
+  } else {
+    try {
+      weekDates = resolveIsoWeekDates(state.weekIso);
+    } catch {
+      weekDates = [];
+    }
   }
 
   const closedLoopItems = state.closedLoop?.items ?? [];
-  const sessions = state.weeklyDraft?.sessions ?? [];
+  const sessions = isQuinzaineActive
+    ? state.quinzaineDraft.sessions ?? []
+    : state.weeklyDraft?.sessions ?? [];
   const cols = weekDates.map((dateIso, idx) => {
     const col = el(
       "div",
@@ -1695,7 +1708,7 @@ function renderWeekTab() {
 
     const head = el("div", "day-col-head");
     head.append(
-      el("span", "day-col-title", `${DAY_LABELS[DAY_KEYS[idx]]} ${formatFrDayMonth(dateIso)}`),
+      el("span", "day-col-title", `${DAY_LABELS[DAY_KEYS[idx % 7]]} ${formatFrDayMonth(dateIso)}`),
       el("span", "day-col-meta", `${Math.round(dayTss)} TSS`)
     );
     col.append(head);
@@ -3044,6 +3057,17 @@ function bindEvents() {
       athleteProfile: state.vault,
       nowIso: new Date().toISOString(),
     });
+    const rOut = state.readinessResult;
+    const toFlag = (scoreVal) =>
+      scoreVal == null ? null : scoreVal < 40 ? "RED" : scoreVal < 65 ? "AMBER" : "GREEN";
+    updateReadinessFlags({
+      sna: toFlag(rOut?.subScores?.auto),
+      snc: toFlag(rOut?.subScores?.snc),
+      tendon:
+        rOut?.gates?.ankle && rOut.gates.ankle !== "ANKLE_CLEAR"
+          ? "RED"
+          : toFlag(rOut?.subScores?.musc),
+    });
     renderAll();
     showToast(`Simulation Readiness : ${state.readinessResult.score ?? "—"}/100`);
   });
@@ -3124,6 +3148,41 @@ function bindEvents() {
   document.getElementById("generate-draft-btn")?.addEventListener("click", async () => {
     const modelType = document.getElementById("model-type-select")?.value ?? "POLARIZED";
     const distributionMode = document.getElementById("distribution-mode-select")?.value ?? "TIZ";
+    const arch =
+      document.getElementById("plan-architecture-select")?.value ??
+      state.activeBlueprint?.engineDirectives?.planArchitecture ??
+      "WEEK_7D";
+
+    if (["WAVE_3D", "WAVE_4D", "POLARIZED_Q"].includes(arch)) {
+      const priorities = state.activeBlueprint?.engineDirectives?.monthlyLeverPriorities ?? {
+        kbox: document.getElementById("lever-priority-kbox")?.value ?? "PRIORITY",
+        rmt: document.getElementById("lever-priority-rmt")?.value ?? "MAINTENANCE",
+        cwi: document.getElementById("lever-priority-cwi")?.value ?? "MAINTENANCE",
+        heat: document.getElementById("lever-priority-heat")?.value ?? "MAINTENANCE",
+        hypoxia: document.getElementById("lever-priority-hypoxia")?.value ?? "MAINTENANCE",
+      };
+      const startIso = resolveIsoWeekDates(state.weekIso)[0] ?? state.todayIso;
+      const qDraft = generateQuinzaineDraft({
+        startDateIso: startIso,
+        totalDays: 14,
+        restDays: 2,
+        waveProfile: arch,
+        monthlyLeverPriorities: priorities,
+        wbltAlert: Boolean(state.readinessResult?.gates?.ankle && state.readinessResult.gates.ankle !== "ANKLE_CLEAR"),
+        weeklyHoursTarget: state.athleteFootprint?.weeklyHoursAvg ?? 10,
+      });
+      state.quinzaineDraft = qDraft;
+      updateQuinzaineState({
+        architecture: arch,
+        priorities,
+        basket: qDraft.quinzaineBasket,
+      });
+      renderAll();
+      showToast(`Quinzaine ${arch} générée (${qDraft.sessions.length} éléments sur ${qDraft.dates.length} j).`);
+      return;
+    }
+
+    state.quinzaineDraft = null;
     const draft = generateWeeklyDraft({
       weekIso: state.weekIso,
       trajectoryContext: state.trajectoryContext,
@@ -3150,6 +3209,15 @@ function bindEvents() {
     renderAll();
     showToast(`Brouillon ${state.weekIso} généré (${draft.sessions.length} éléments).`);
   });
+
+  if (typeof globalThis.addEventListener === "function") {
+    globalThis.addEventListener("storage", (ev) => {
+      if (ev?.key === ECOSYSTEM_LEDGER_KEY) {
+        state.ecosystemLedger = readEcosystemLedger();
+        renderAll();
+      }
+    });
+  }
 
   document.getElementById("recalibrate-today-btn")?.addEventListener("click", async () => {
     if (!state.weeklyDraft) {
@@ -3673,7 +3741,19 @@ function bindEvents() {
         breathRecoveryPerWeek: Math.max(0, Math.min(5, Number(fd.get("breathRecoveryPerWeek")) || 0)),
         mentalPerWeek: Math.max(0, Math.min(4, Number(fd.get("mentalPerWeek")) || 0)),
       },
+      planArchitecture: String(fd.get("planArchitecture") ?? prevDir.planArchitecture ?? "WEEK_7D"),
+      monthlyLeverPriorities: {
+        kbox: String(fd.get("leverKbox") ?? prevDir.monthlyLeverPriorities?.kbox ?? "PRIORITY"),
+        rmt: String(fd.get("leverRmt") ?? prevDir.monthlyLeverPriorities?.rmt ?? "MAINTENANCE"),
+        cwi: String(fd.get("leverCwi") ?? prevDir.monthlyLeverPriorities?.cwi ?? "MAINTENANCE"),
+        heat: String(fd.get("leverHeat") ?? prevDir.monthlyLeverPriorities?.heat ?? "MAINTENANCE"),
+        hypoxia: String(fd.get("leverHypoxia") ?? prevDir.monthlyLeverPriorities?.hypoxia ?? "MAINTENANCE"),
+      },
     };
+    updateQuinzaineState({
+      architecture: nextDirectives.planArchitecture,
+      priorities: nextDirectives.monthlyLeverPriorities,
+    });
     state.weekModelOverridden = false;
 
     if (state.demoMode) {
