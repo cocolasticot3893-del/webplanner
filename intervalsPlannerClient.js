@@ -645,6 +645,13 @@ export async function fetchActivitiesWindow({
         elapsed_time: toFiniteOrNull(act.elapsed_time),
         distance: toFiniteOrNull(act.distance),
         icu_training_load: toFiniteOrNull(act.icu_training_load),
+        icu_joules: toFiniteOrNull(act.icu_joules),
+        work: toFiniteOrNull(act.work),
+        average_watts: toFiniteOrNull(act.average_watts ?? act.icu_average_watts),
+        icu_weighted_avg_watts: toFiniteOrNull(
+          act.icu_weighted_avg_watts ?? act.icu_normalized_watts
+        ),
+        icu_intensity: toFiniteOrNull(act.icu_intensity),
         decoupling: toFiniteOrNull(act.decoupling),
         zone_times: zoneTimes,
         hr_zone_times: Array.isArray(act.icu_hr_zone_times)

@@ -69,7 +69,9 @@ import {
 } from "./plannerEngine.js";
 import {
   ECOSYSTEM_LEDGER_KEY,
+  getActiveInterferenceLocks,
   readEcosystemLedger,
+  recordInterferenceEvent,
   updateQuinzaineState,
   updateReadinessFlags,
 } from "./ecosystemLedger.js";
@@ -1076,6 +1078,21 @@ function renderTodayTab() {
     }
     if (r?.gates?.coldBathBlocked) {
       pills.push(el("span", "pill-badge is-red", "Bain froid interdit (<4h kBox)"));
+    }
+    const activeLocks = getActiveInterferenceLocks(Date.now());
+    for (const lk of activeLocks) {
+      pills.push(
+        el(
+          "span",
+          "pill-badge is-amber tabular-num",
+          `Verrou ${lk.rule} (${lk.remainingHours}h)`
+        )
+      );
+    }
+    if (r?.zScores && r.zScores.hrv === null && r.zScores.restingHR === null) {
+      pills.push(
+        el("span", "pill-badge is-amber", "Mesures matinales J0 en attente (HRV / FC repos)")
+      );
     }
     if (pills.length === 0) {
       pills.push(el("span", "pill-badge is-green", "Aucun veto physiologique actif"));
@@ -2295,6 +2312,12 @@ function renderActiveBlueprint() {
     setVal("mobilityPerWeek", d.holisticQuotas?.mobilityPerWeek ?? 3);
     setVal("breathRecoveryPerWeek", d.holisticQuotas?.breathRecoveryPerWeek ?? 3);
     setVal("mentalPerWeek", d.holisticQuotas?.mentalPerWeek ?? 2);
+    setVal("planArchitecture", d.planArchitecture ?? "WEEK_7D");
+    setVal("leverKbox", d.monthlyLeverPriorities?.kbox ?? "PRIORITY");
+    setVal("leverRmt", d.monthlyLeverPriorities?.rmt ?? "MAINTENANCE");
+    setVal("leverCwi", d.monthlyLeverPriorities?.cwi ?? "MAINTENANCE");
+    setVal("leverHeat", d.monthlyLeverPriorities?.heat ?? "MAINTENANCE");
+    setVal("leverHypoxia", d.monthlyLeverPriorities?.hypoxia ?? "MAINTENANCE");
   }
 
   if (matrixBox) {
@@ -2660,6 +2683,7 @@ function computeLocalReadinessFromWindow(allWellness, allActivities) {
 }
 
 async function reloadPlannerData() {
+  state.todayIso = formatLocalYmd(new Date());
   const [
     goals,
     mesocycles,
@@ -2745,6 +2769,36 @@ async function reloadPlannerData() {
 
   if (allWellness.length > 0) {
     state.readinessResult = computeLocalReadinessFromWindow(allWellness, allActivities);
+    const rSync = state.readinessResult;
+    const toFlag = (scoreVal) =>
+      scoreVal == null ? null : scoreVal < 40 ? "RED" : scoreVal < 65 ? "AMBER" : "GREEN";
+    const partialFlags = {};
+    const snaF = toFlag(rSync?.subScores?.auto);
+    const sncF = toFlag(rSync?.subScores?.snc);
+    const muscF =
+      rSync?.gates?.ankle && rSync.gates.ankle !== "ANKLE_CLEAR"
+        ? "RED"
+        : toFlag(rSync?.subScores?.musc);
+    if (snaF) partialFlags.sna = snaF;
+    if (sncF) partialFlags.snc = sncF;
+    if (muscF) partialFlags.tendon = muscF;
+    if (Object.keys(partialFlags).length > 0) {
+      updateReadinessFlags(partialFlags);
+    }
+  }
+  const ftpRef = Number(state.vault?.ftpW) || 320;
+  for (const act of allActivities.slice(-15)) {
+    const sec = Number(act?.moving_time ?? 0);
+    const tss = Number(act?.icu_training_load ?? 0);
+    const estKj =
+      Number(act?.icu_joules) > 20000
+        ? Math.round(Number(act.icu_joules) / 1000)
+        : sec > 0 && tss > 0
+          ? Math.round(((ftpRef * Math.sqrt((tss * 36) / sec)) / 1.08) * sec / 1000)
+          : 0;
+    if (estKj >= 3000 && act?.start_date_local) {
+      recordInterferenceEvent("KEY_RIDE", { at: act.start_date_local, workKj: estKj });
+    }
   }
 
   recomputeTrajectory();
@@ -2758,6 +2812,16 @@ async function tryAutoLoadStaticSnapshot() {
     if (!res.ok) return;
     const data = await res.json();
     if (data && typeof data === "object" && !Array.isArray(data)) {
+      const existing = await getSnapshot("horizon_snapshot");
+      const existingMs = Date.parse(String(existing?.updatedAt ?? ""));
+      const staticMs = Date.parse(String(data.generatedAt ?? ""));
+      if (
+        existing &&
+        Number.isFinite(existingMs) &&
+        (!Number.isFinite(staticMs) || existingMs >= staticMs)
+      ) {
+        return;
+      }
       await saveSnapshot({
         snapshotKey: "horizon_snapshot",
         source:
@@ -2776,6 +2840,7 @@ async function tryAutoLoadStaticSnapshot() {
 }
 
 async function runIntervalsSync({ forceBackfill = false, silentNoKey = false } = {}) {
+  state.todayIso = formatLocalYmd(new Date());
   const athleteId = state.vault.INTERVALS_ATHLETE_ID || "0";
   const apiKey = state.vault.INTERVALS_API_KEY;
   if (!apiKey) {
@@ -3410,6 +3475,7 @@ function bindEvents() {
     state.weeklyDraft = state.demoMode
       ? nextDraft
       : await saveWeeklyDraft(nextDraft);
+    recomputeClosedLoopAndNutrition();
     renderAll();
     openSlotEditDialog(state.weeklyDraft.sessions.length - 1);
   });
@@ -3463,6 +3529,7 @@ function bindEvents() {
     state.weeklyDraft = state.demoMode
       ? nextDraft
       : await saveWeeklyDraft(nextDraft);
+    recomputeClosedLoopAndNutrition();
     document.getElementById("slot-edit-dialog")?.close();
     renderAll();
   });
@@ -3480,6 +3547,7 @@ function bindEvents() {
     state.weeklyDraft = state.demoMode
       ? nextDraft
       : await saveWeeklyDraft(nextDraft);
+    recomputeClosedLoopAndNutrition();
     document.getElementById("slot-edit-dialog")?.close();
     renderAll();
   });

@@ -401,7 +401,12 @@ export function computeWeeklyNutritionPlan({
     const nonExerciseFactor = Math.max(0, 1 - Math.min(day.durationMin, 1440) / 1440);
     const exerciseKcal = Math.round(Math.max(0, day.workKj));
     const tdeeKcal = Math.round(bmrKcal * neatFactor * nonExerciseFactor + exerciseKcal);
-    const targetIntakeKcal = Math.round(carbsG * 4 + proteinG * 4 + fatG * 9);
+    const minSafeIntakeKcal = Math.round(tdeeKcal - 1500);
+    const rawIntakeKcal = Math.round(carbsG * 4 + proteinG * 4 + fatG * 9);
+    const targetIntakeKcal =
+      tdeeKcal > 4800 && rawIntakeKcal < minSafeIntakeKcal
+        ? minSafeIntakeKcal
+        : rawIntakeKcal;
 
     const waterLiters = round2(
       weightKg * 0.035 + (day.durationMin / 60) * 0.65 + (day.hasHeat ? 0.8 : 0)

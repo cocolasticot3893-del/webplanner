@@ -553,6 +553,10 @@ function normalizeAvailabilityTemplateRecord(
       clean.isDefault !== undefined
         ? Boolean(clean.isDefault)
         : Boolean(existing?.isDefault),
+    isUserCustomized:
+      clean.isUserCustomized !== undefined
+        ? Boolean(clean.isUserCustomized)
+        : Boolean(existing?.isUserCustomized),
     days,
     createdAt:
       typeof existing?.createdAt === "string"
@@ -607,11 +611,30 @@ function normalizeWeeklyDraftRecord(rawDraft, nowIso, existing = null) {
       typeof clean.mesocycleId === "string"
         ? clean.mesocycleId.trim()
         : existing?.mesocycleId ?? "",
+    modelType:
+      typeof clean.modelType === "string" && clean.modelType.trim()
+        ? clean.modelType.trim()
+        : existing?.modelType ?? "POLARIZED",
+    distributionMode:
+      typeof clean.distributionMode === "string" && clean.distributionMode.trim()
+        ? clean.distributionMode.trim()
+        : existing?.distributionMode ?? "TIZ",
     sessions,
     summary:
       clean.summary && typeof clean.summary === "object" && !Array.isArray(clean.summary)
         ? clean.summary
         : existing?.summary ?? {},
+    constraintAudit:
+      clean.constraintAudit &&
+      typeof clean.constraintAudit === "object" &&
+      !Array.isArray(clean.constraintAudit)
+        ? clean.constraintAudit
+        : existing?.constraintAudit ?? null,
+    decisionLog: Array.isArray(clean.decisionLog)
+      ? clean.decisionLog
+      : Array.isArray(existing?.decisionLog)
+        ? existing.decisionLog
+        : [],
     pushHistory,
     createdAt:
       typeof existing?.createdAt === "string"
@@ -929,8 +952,14 @@ export function computeAthleteWeeklyFootprint(
  */
 export function buildAvailabilityFromFootprint(
   footprint,
-  currentTemplate = null
+  currentTemplateOrOpts = null
 ) {
+  const currentTemplate =
+    currentTemplateOrOpts &&
+    typeof currentTemplateOrOpts === "object" &&
+    "baseAvailability" in currentTemplateOrOpts
+      ? currentTemplateOrOpts.baseAvailability
+      : currentTemplateOrOpts;
   /** @type {Record<string, any>} */
   const days = {};
   const byDay = footprint?.byDayOfWeek ?? {};

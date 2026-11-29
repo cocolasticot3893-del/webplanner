@@ -455,12 +455,15 @@ export function computeMultidimensionalReadiness({
       : finiteOrNull(rawSleepHyg);
   const uHyg = sleepHygNum === null ? null : sleepHygNum >= 1 ? 85 : 35;
 
-  const sAuto = renormDomainScore([
-    [uHrv, 0.40],
-    [uRhr, 0.25],
-    [uSleep, 0.25],
-    [uHyg, 0.10],
-  ]);
+  const hasObjectiveAuto = uHrv !== null || uRhr !== null || uSleep !== null;
+  const sAuto = hasObjectiveAuto
+    ? renormDomainScore([
+        [uHrv, 0.40],
+        [uRhr, 0.25],
+        [uSleep, 0.25],
+        [uHyg, 0.10],
+      ])
+    : null;
 
   // --- 2. S_snc ---
   const cogZRaw = finiteOrNull(today.CognitiveZ);
@@ -739,7 +742,11 @@ export function computeMultidimensionalReadiness({
     wbltMin !== null && wbltBaseMin !== null ? wbltMin - wbltBaseMin : null;
 
   const asymThreshold = Number(athleteProfile?.wbltAsymAlertCm) || 0.5;
-  const stiffStop = Number(athleteProfile?.ankleStiffnessAlertScore) > 10 ? 15 : 15;
+  const rawStiffStop = Number(athleteProfile?.ankleStiffnessAlertScore);
+  const stiffStop =
+    Number.isFinite(rawStiffStop) && rawStiffStop > 0
+      ? Math.max(8, Math.min(30, rawStiffStop))
+      : 15;
 
   const ankleStop =
     (wbltDrop7d !== null && wbltDrop7d < -1.0) ||
@@ -799,7 +806,7 @@ export function computeMultidimensionalReadiness({
   if (glycogenCost) triggers.push("GLYCOGEN_INTERNAL_COST");
 
   const coldBathBlocked =
-    latestStrengthHours !== null && latestStrengthHours < 4.0;
+    latestStrengthHours !== null && latestStrengthHours < 6.0;
 
   // Cascade de priorité pour décision opérationnelle finale
   let effectiveDecision = tier;
@@ -2886,10 +2893,17 @@ export function generateWeeklyDraft({
     MODEL_RATIOS[String(effectiveModelType).toUpperCase()] ?? MODEL_RATIOS.POLARIZED;
   const volMult = clip(finiteOrNull(readinessResult?.volumeMultiplier) ?? 1.0, 0, 1.5);
 
+  const partialRatio = isPartialCurrentWeek ? remainingDaysCount / 7 : 1;
   const rawBaseTss = finiteOrNull(currentWeekTraj.tssTarget);
-  const baseTss = rawBaseTss !== null && rawBaseTss > 0 ? rawBaseTss : 340;
+  const baseTss =
+    rawBaseTss !== null && rawBaseTss > 0
+      ? Math.round(rawBaseTss * partialRatio)
+      : Math.round(340 * partialRatio);
   const rawBaseDur = finiteOrNull(currentWeekTraj.durationMinTarget);
-  const baseDur = rawBaseDur !== null && rawBaseDur > 0 ? rawBaseDur : 420;
+  const baseDur =
+    rawBaseDur !== null && rawBaseDur > 0
+      ? Math.round(rawBaseDur * partialRatio)
+      : Math.round(420 * partialRatio);
   const safeMaxTier = clip(
     Math.round(finiteOrNull(readinessResult?.maxAllowedIntensityTier) ?? 3),
     0,
@@ -2920,6 +2934,7 @@ export function generateWeeklyDraft({
     lockedEvents,
     priorContext: {
       ctl0: safeCtl0,
+      wbltAlert: ankleStop || ankleWarn,
       ...priorContext,
     },
     athleteFootprint: resolvedFootprint,
@@ -3145,8 +3160,11 @@ export function generateWeeklyDraft({
       });
     }
 
-    // Injection éventuelle WBLT si alerte cheville
-    if (ankleStop || ankleWarn) {
+    // Injection éventuelle WBLT si alerte cheville (sans doublon sur le même jour)
+    if (
+      (ankleStop || ankleWarn) &&
+      !ds.notes.some((n) => n.archetypeId === "ANKLE_THORACIC_MOBILITY")
+    ) {
       ds.notes.push({
         archetypeId: "ANKLE_THORACIC_MOBILITY",
         mode: "WBLT_ONLY",
@@ -4244,8 +4262,14 @@ export function generateQuinzaineDraft({
 
     // 2. Leviers kBox, RMT, CWI, Heat, Hypoxia (zéro empilement heat + hypoxia le même jour)
     let hasKboxToday = false;
+    const isFollowedByKeySoon =
+      profile === "POLARIZED_Q" &&
+      i < activeCount - 1 &&
+      (i + 1) < 6 &&
+      ((i + 1) % 2 === 0);
     const canKboxToday =
       placed.kbox < basket.targets.kbox &&
+      !isFollowedByKeySoon &&
       ((profile === "WAVE_3D" && dayRole === "KEY" && !wbltAlert) ||
         (profile !== "WAVE_3D" && dayRole === "Z2_KBOX"));
     if (canKboxToday) {
@@ -4307,6 +4331,25 @@ export function generateQuinzaineDraft({
     }
   }
 
+  const safeWeeklyHours = Math.max(1, finiteOrNull(weeklyHoursTarget) ?? 12);
+  const quinzaineTargetMin = Math.round(safeWeeklyHours * 2 * 60);
+  const rawTotalMinutes = sessions
+    .filter((s) => s.category === "WORKOUT")
+    .reduce((acc, s) => acc + (s.durationMin ?? 0), 0);
+  const scaleFactor =
+    rawTotalMinutes > 0 && Math.abs(safeWeeklyHours - 12) > 0.5
+      ? Math.max(0.5, Math.min(2.2, quinzaineTargetMin / rawTotalMinutes))
+      : 1.0;
+  if (scaleFactor !== 1.0) {
+    for (const s of sessions) {
+      if (s.category === "WORKOUT" && typeof s.durationMin === "number") {
+        s.durationMin = Math.max(20, Math.round(s.durationMin * scaleFactor));
+        if (typeof s.icu_training_load === "number") {
+          s.icu_training_load = Math.max(15, Math.round(s.icu_training_load * scaleFactor));
+        }
+      }
+    }
+  }
   const totalMinutes = sessions
     .filter((s) => s.category === "WORKOUT")
     .reduce((acc, s) => acc + (s.durationMin ?? 0), 0);
