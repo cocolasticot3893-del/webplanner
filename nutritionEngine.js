@@ -128,8 +128,9 @@ function computeActivityWorkKj(act, ftpW) {
         : tss > 0
           ? Math.sqrt((tss * 36) / sec)
           : 0.68;
+  const CYCLING_VARIABILITY_INDEX = 1.08;
   return Math.min(
-    Math.round((ftpW * clamp(rawIf, 0.5, 1.15) * sec) / 1000),
+    Math.round(((ftpW * clamp(rawIf, 0.5, 1.15)) / CYCLING_VARIABILITY_INDEX * sec) / 1000),
     physMaxKj
   );
 }
@@ -174,8 +175,15 @@ function computePlannedSessionWorkKj(session, ftpW) {
   if (isStrengthOrKbox(session)) {
     return Math.round(min * 4.5);
   }
-  const estIf = clamp(Number(session.estimatedIf) || 0.7, 0.5, 1.15);
-  return Math.round((ftpW * estIf * min * 60) / 1000);
+  const sec = min * 60;
+  const tss = Number(session.icu_training_load ?? 0);
+  const rawIf =
+    Number.isFinite(tss) && tss > 0
+      ? Math.sqrt((tss * 36) / sec)
+      : Number(session.estimatedIf) || 0.7;
+  const estIf = clamp(rawIf, 0.5, 1.15);
+  const CYCLING_VARIABILITY_INDEX = 1.08;
+  return Math.round((((ftpW * estIf) / CYCLING_VARIABILITY_INDEX) * sec) / 1000);
 }
 
 function buildPescoVegMealTiming({
@@ -387,11 +395,12 @@ export function computeWeeklyNutritionPlan({
             : 1.3;
     const fatG = Math.round(weightKg * fatPerKg);
 
-    // BMR (Mifflin-St Jeor simplifié ou repli 24.3 kcal/kg) * facteur NEAT hors sport (1.35) + dépense exercice (1 kJ ≈ 1 kcal)
+    // BMR (Mifflin-St Jeor simplifié ou repli 24.3 kcal/kg) * facteur NEAT hors sport (1.35) proratisé hors temps d'effort + dépense exercice (1 kJ ≈ 1 kcal)
     const bmrKcal = weightKg * 24.3;
     const neatFactor = 1.35;
+    const nonExerciseFactor = Math.max(0, 1 - Math.min(day.durationMin, 1440) / 1440);
     const exerciseKcal = Math.round(Math.max(0, day.workKj));
-    const tdeeKcal = Math.round(bmrKcal * neatFactor + exerciseKcal);
+    const tdeeKcal = Math.round(bmrKcal * neatFactor * nonExerciseFactor + exerciseKcal);
     const targetIntakeKcal = Math.round(carbsG * 4 + proteinG * 4 + fatG * 9);
 
     const waterLiters = round2(

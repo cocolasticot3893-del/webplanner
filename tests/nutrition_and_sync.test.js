@@ -493,4 +493,32 @@ describe("nutritionEngine.js — Fuel for the Work Required 24h Pesco-Végétari
     assert.equal(sat.workKj, 2339);
     assert.ok(sat.tdeeKcal < 5000, `TDEE doublé inattendu: ${sat.tdeeKcal}`);
   });
+
+  it("calcule un TDEE < 6000 kcal pour 2026-11-29 (281 min / 204 TSS) à 70 kg même avec FTP élevée (388 W)", () => {
+    const plan = computeWeeklyNutritionPlan({
+      weeklyDraft: {
+        weekKey: "2026-W48",
+        sessions: [
+          {
+            date: "2026-11-29",
+            category: "WORKOUT",
+            type: "Ride",
+            archetypeId: "LONG_RIDE_FUELING",
+            name: "Sortie Longue 281 min",
+            durationMin: 281,
+            icu_training_load: 204,
+            estimatedIf: 0.71,
+            intensityTier: 2,
+          },
+        ],
+      },
+      completedActivities: [],
+      athleteProfile: { weightKg: 70, ftpW: 388 },
+      todayIso: "2026-11-29",
+    });
+    const sun = plan.days.find((d) => d.date === "2026-11-29");
+    assert.ok(sun);
+    assert.ok(sun.workKj < 4100, `workKj trop élevé: ${sun.workKj}`);
+    assert.ok(sun.tdeeKcal < 6000, `tdeeKcal attendu < 6000, reçu: ${sun.tdeeKcal}`);
+  });
 });
