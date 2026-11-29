@@ -1,10 +1,10 @@
-/**
+﻿/**
  * Service Worker offline-first pour WebPlanner.
- * Stratégie Cache-First sur les assets statiques versionnés de même origine.
+ * StratÃ©gie Cache-First sur les assets statiques versionnÃ©s de mÃªme origine.
  * Network-Only strict sur Intervals.icu, Gemini API et Google Apps Script.
  */
 
-const CACHE_NAME = "webplanner-v4.9";
+const CACHE_NAME = "webplanner-v4.11";
 
 const PRECACHE_ASSETS = [
   "./",
@@ -46,13 +46,13 @@ self.addEventListener("install", (event) => {
             const response = await fetch(assetUrl, { cache: "no-cache" });
             if (!response.ok) {
               throw new Error(
-                `Échec du pré-cache (${response.status}) : ${assetUrl}`
+                `Ã‰chec du prÃ©-cache (${response.status}) : ${assetUrl}`
               );
             }
             return cache.put(assetUrl, response);
           })
         );
-        // Pré-cache non bloquant du snapshot DuckDB statique s'il est déployé
+        // PrÃ©-cache non bloquant du snapshot DuckDB statique s'il est dÃ©ployÃ©
         try {
           const snapRes = await fetch(SNAPSHOT_ASSET, { cache: "no-cache" });
           if (snapRes.ok) {
@@ -82,7 +82,7 @@ self.addEventListener("activate", (event) => {
 });
 
 /**
- * Vérifie si la requête cible un hôte API externe à traiter en Network-Only strict.
+ * VÃ©rifie si la requÃªte cible un hÃ´te API externe Ã  traiter en Network-Only strict.
  * @param {URL} url
  * @returns {boolean}
  */
@@ -114,7 +114,7 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Network-First pour ./data/horizon_snapshot.json (fraîcheur en ligne + repli offline)
+  // Network-First pour ./data/horizon_snapshot.json (fraÃ®cheur en ligne + repli offline)
   if (url.pathname === SNAPSHOT_PATH && !url.search) {
     event.respondWith(
       fetch(request)

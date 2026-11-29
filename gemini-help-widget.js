@@ -1,4 +1,3 @@
-// GENERATED from shared/ - do not edit
 /**
  * GeminiHelpWidget - Widget autonome (IIFE, 0 dépendance, Shadow DOM isolé)
  * Apporte un manuel d'utilisation interactif (? Aide) et un panneau chat Gemini (✨ Gemini)
@@ -22,15 +21,16 @@
   var QUICK_ACTIONS_RE = /<quick_actions>\s*([\s\S]*?)\s*<\/quick_actions>/i;
 
   var STYLES = [
-    ":host { all: initial; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, sans-serif; color: #e2e8f0; }",
+    ":host { all: initial; display: block; width: 100%; flex: 0 0 auto; align-self: flex-start; position: sticky; top: 0; left: 0; right: 0; z-index: 9990; box-sizing: border-box; line-height: normal; font-size: 16px; height: auto; min-height: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, sans-serif; color: #e2e8f0; }",
     "*, *::before, *::after { box-sizing: border-box; }",
-    ".ghw-root { position: fixed; inset: 0; pointer-events: none; z-index: 2147483000; font-size: 14px; line-height: 1.5; color: #e2e8f0; }",
-    /* Dock flottant */
-    ".ghw-dock { position: fixed; right: 18px; bottom: 18px; display: flex; gap: 10px; pointer-events: auto; z-index: 2147483001; }",
-    ".ghw-fab { display: inline-flex; align-items: center; gap: 7px; padding: 10px 15px; border-radius: 999px; border: 1px solid #334155; background: rgba(17, 26, 44, 0.94); color: #e2e8f0; font-size: 13px; font-weight: 600; cursor: pointer; box-shadow: 0 10px 25px rgba(2, 6, 23, 0.55); backdrop-filter: blur(10px); transition: transform 0.16s ease, border-color 0.16s ease, background 0.16s ease; }",
-    ".ghw-fab:hover { transform: translateY(-2px); border-color: #38bdf8; background: #1e293b; }",
+    ".ghw-root { position: relative; width: 100%; font-size: 14px; line-height: 1.5; color: #e2e8f0; }",
+    /* Barre supérieure compacte */
+    ".ghw-dock { position: relative; width: 100%; box-sizing: border-box; display: flex; justify-content: flex-end; align-items: center; gap: 8px; padding: calc(env(safe-area-inset-top, 0px) + 6px) 12px 6px; background: rgba(11, 15, 23, 0.92); backdrop-filter: blur(8px); border-bottom: 1px solid rgba(255, 255, 255, 0.08); }",
+    ".ghw-dock.is-hidden { display: none !important; }",
+    ".ghw-fab { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; line-height: 1.1; border-radius: 999px; border: 1px solid #334155; background: rgba(17, 26, 44, 0.94); color: #e2e8f0; font-size: 12px; font-weight: 600; cursor: pointer; box-shadow: 0 4px 12px rgba(2, 6, 23, 0.45); transition: transform 0.16s ease, border-color 0.16s ease, background 0.16s ease; }",
+    ".ghw-fab:hover { transform: translateY(-1px); border-color: #38bdf8; background: #1e293b; }",
     ".ghw-fab--gemini { background: linear-gradient(135deg, rgba(56, 189, 248, 0.2), rgba(99, 102, 241, 0.25)), #111a2c; border-color: rgba(56, 189, 248, 0.5); }",
-    ".ghw-fab--gemini:hover { border-color: #38bdf8; box-shadow: 0 10px 28px rgba(56, 189, 248, 0.25); }",
+    ".ghw-fab--gemini:hover { border-color: #38bdf8; box-shadow: 0 4px 14px rgba(56, 189, 248, 0.25); }",
     /* Boutons génériques */
     ".ghw-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 7px 12px; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: #e2e8f0; font-size: 12px; font-weight: 600; cursor: pointer; transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease; }",
     ".ghw-btn:hover:not(:disabled) { background: #293548; border-color: #38bdf8; }",
@@ -43,10 +43,10 @@
     ".ghw-btn--recording { border-color: #ef4444; background: rgba(239, 68, 68, 0.22); color: #fecaca; animation: ghw-pulse 1.2s infinite; }",
     "@keyframes ghw-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.45); } 50% { box-shadow: 0 0 0 6px rgba(239, 68, 68, 0); } }",
     /* Overlay commun */
-    ".ghw-backdrop { position: fixed; inset: 0; background: rgba(2, 6, 23, 0.72); backdrop-filter: blur(4px); pointer-events: auto; display: none; z-index: 2147483002; }",
+    ".ghw-backdrop { position: fixed; inset: 0; background: rgba(2, 6, 23, 0.72); backdrop-filter: blur(4px); pointer-events: auto; display: none; z-index: 10000; }",
     ".ghw-backdrop.is-open { display: block; }",
     /* Modale Aide */
-    ".ghw-modal { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(880px, calc(100vw - 24px)); max-height: calc(100dvh - 32px); display: none; flex-direction: column; background: #0b1220; border: 1px solid #1e293b; border-radius: 16px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.7); pointer-events: auto; z-index: 2147483003; overflow: hidden; }",
+    ".ghw-modal { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(880px, calc(100vw - 24px)); max-height: calc(100dvh - 32px); display: none; flex-direction: column; background: #0b1220; border: 1px solid #1e293b; border-radius: 16px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.7); pointer-events: auto; z-index: 10001; overflow: hidden; }",
     ".ghw-modal.is-open { display: flex; }",
     ".ghw-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px; background: #111a2c; border-bottom: 1px solid #1e293b; }",
     ".ghw-title-wrap { min-width: 0; }",
@@ -71,7 +71,7 @@
     ".ghw-help-answer { padding: 12px; border-radius: 10px; background: #0b1220; border: 1px solid #1e293b; font-size: 13px; display: none; flex-direction: column; gap: 6px; }",
     ".ghw-help-answer.is-visible { display: flex; }",
     /* Panneau latéral Chat Gemini */
-    ".ghw-drawer { position: fixed; top: 0; right: 0; width: 420px; max-width: 100vw; height: 100dvh; display: flex; flex-direction: column; background: #0b1220; border-left: 1px solid #1e293b; box-shadow: -16px 0 44px rgba(0, 0, 0, 0.65); pointer-events: auto; z-index: 2147483004; transform: translateX(100%); transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1); }",
+    ".ghw-drawer { position: fixed; top: 0; right: 0; width: 420px; max-width: 100vw; height: 100dvh; display: flex; flex-direction: column; background: #0b1220; border-left: 1px solid #1e293b; box-shadow: -16px 0 44px rgba(0, 0, 0, 0.65); pointer-events: auto; z-index: 10002; transform: translateX(100%); transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1); }",
     ".ghw-drawer.is-open { transform: translateX(0); }",
     ".ghw-model-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 14px; background: #0f172a; border-bottom: 1px solid #1e293b; font-size: 11px; color: #94a3b8; }",
     ".ghw-select { padding: 4px 8px; border-radius: 6px; border: 1px solid #334155; background: #1e293b; color: #e2e8f0; font-size: 11px; outline: none; max-width: 190px; }",
@@ -209,19 +209,6 @@
 
   function formatInline(str) {
     return str
-      .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, function (_m, label, rawUrl) {
-        var cleanUrl = String(rawUrl || "").trim();
-        if (/^https?:\/\//i.test(cleanUrl)) {
-          return (
-            '<a href="' +
-            cleanUrl +
-            '" target="_blank" rel="noopener noreferrer">' +
-            label +
-            "</a>"
-          );
-        }
-        return label;
-      })
       .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
       .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
   }
@@ -578,21 +565,37 @@
     var existingHost = document.getElementById(HOST_ID);
     if (existingHost) {
       state.host = existingHost;
-      state.shadow = existingHost;
+      state.shadow = existingHost.shadowRoot || existingHost.attachShadow({ mode: "open" });
       state.shadow.innerHTML = "";
     } else {
       state.host = document.createElement("div");
       state.host.id = HOST_ID;
-      state.shadow = state.host;
-      document.body.appendChild(state.host);
+      var bodyCS = global.getComputedStyle ? global.getComputedStyle(document.body) : null;
+      var padTop = bodyCS ? (parseFloat(bodyCS.paddingTop) || 0) : 0;
+      var padLeft = bodyCS ? (parseFloat(bodyCS.paddingLeft) || 0) : 0;
+      var padRight = bodyCS ? (parseFloat(bodyCS.paddingRight) || 0) : 0;
+      var extraStyle = "";
+      if (padTop > 0) extraStyle += " margin-top: -" + padTop + "px; margin-bottom: " + padTop + "px;";
+      if (padLeft > 0 || padRight > 0) extraStyle += " margin-left: -" + padLeft + "px; width: calc(100% + " + (padLeft + padRight) + "px);";
+      state.host.style.cssText = "display: block; width: 100%; flex: 0 0 auto; align-self: flex-start; position: sticky; top: 0; left: 0; right: 0; z-index: 9990; box-sizing: border-box; line-height: normal; font-size: 16px; height: auto; min-height: 0;" + extraStyle;
+      state.shadow = state.host.attachShadow({ mode: "open" });
+      document.body.prepend(state.host);
     }
+
+    var styleEl = document.createElement("style");
+    styleEl.textContent = STYLES;
+    state.shadow.appendChild(styleEl);
 
     var root = document.createElement("div");
     root.className = "ghw-root";
     root.innerHTML =
-      '<div class="ghw-backdrop" data-action="close-all" hidden></div>' +
+      '<div class="ghw-dock">' +
+      '  <button type="button" class="ghw-fab" data-action="open-help" title="Manuel d\'utilisation">❓ Aide</button>' +
+      '  <button type="button" class="ghw-fab ghw-fab--gemini" data-action="open-chat" title="Assistant Gemini">✨ Gemini</button>' +
+      "</div>" +
+      '<div class="ghw-backdrop" data-action="close-all"></div>' +
       /* Modale Aide */
-      '<section class="ghw-modal" role="dialog" aria-modal="true" aria-label="Manuel d\'utilisation" hidden>' +
+      '<section class="ghw-modal" role="dialog" aria-modal="true" aria-label="Manuel d\'utilisation">' +
       '  <header class="ghw-header">' +
       '    <div class="ghw-title-wrap">' +
       '      <h2 class="ghw-title" data-ref="helpTitle"></h2>' +
@@ -621,7 +624,7 @@
       "  </div>" +
       "</section>" +
       /* Panneau Chat Gemini */
-      '<aside class="ghw-drawer" role="dialog" aria-modal="true" aria-label="Chat Gemini" hidden>' +
+      '<aside class="ghw-drawer" role="dialog" aria-modal="true" aria-label="Chat Gemini">' +
       '  <header class="ghw-header">' +
       '    <div class="ghw-title-wrap">' +
       '      <h2 class="ghw-title" data-ref="chatTitle">✨ Gemini</h2>' +
@@ -659,11 +662,13 @@
     bindEvents(root);
     populateModelSelect();
     state.mounted = true;
+    setVisible(state.dockVisible !== false);
   }
 
   function cacheRefs(root) {
     var refs = root.querySelectorAll("[data-ref]");
     state.els = {
+      dock: root.querySelector(".ghw-dock"),
       backdrop: root.querySelector(".ghw-backdrop"),
       modal: root.querySelector(".ghw-modal"),
       drawer: root.querySelector(".ghw-drawer")
@@ -1148,23 +1153,19 @@
 
   function openHelp() {
     if (!state.mounted) init({});
+    if (state.dockVisible === false) return;
     state.activePanel = "help";
-    state.els.backdrop.hidden = false;
     state.els.backdrop.classList.add("is-open");
-    state.els.drawer.hidden = true;
     state.els.drawer.classList.remove("is-open");
-    state.els.modal.hidden = false;
     state.els.modal.classList.add("is-open");
   }
 
   function openChat() {
     if (!state.mounted) init({});
+    if (state.dockVisible === false) return;
     state.activePanel = "chat";
-    state.els.backdrop.hidden = false;
     state.els.backdrop.classList.add("is-open");
-    state.els.modal.hidden = true;
     state.els.modal.classList.remove("is-open");
-    state.els.drawer.hidden = false;
     state.els.drawer.classList.add("is-open");
     updateKeyButtonStatus();
     setTimeout(function () {
@@ -1176,11 +1177,8 @@
     if (!state.mounted) return;
     state.activePanel = null;
     state.keyDrawerOpen = false;
-    state.els.backdrop.hidden = true;
     state.els.backdrop.classList.remove("is-open");
-    state.els.modal.hidden = true;
     state.els.modal.classList.remove("is-open");
-    state.els.drawer.hidden = true;
     state.els.drawer.classList.remove("is-open");
     state.els.keyDrawer.classList.remove("is-open");
   }
@@ -1199,10 +1197,26 @@
     return global.GeminiHelpWidget;
   }
 
+  function setVisible(visible) {
+    state.dockVisible = Boolean(visible);
+    if (!state.mounted || !state.els || !state.els.dock || !state.host) return;
+    if (state.dockVisible) {
+      state.host.style.display = "block";
+      state.els.dock.classList.remove("is-hidden");
+      document.documentElement.style.setProperty("--ghw-bar-height", state.host.offsetHeight + "px");
+    } else {
+      state.host.style.display = "none";
+      state.els.dock.classList.add("is-hidden");
+      document.documentElement.style.setProperty("--ghw-bar-height", "0px");
+      close();
+    }
+  }
+
   global.GeminiHelpWidget = {
     init: init,
     openHelp: openHelp,
     openChat: openChat,
-    close: close
+    close: close,
+    setVisible: setVisible
   };
 })(typeof window !== "undefined" ? window : globalThis);
