@@ -374,8 +374,8 @@ export function computeWeeklyNutritionPlan({
       );
     }
 
-    const carbsPerKg = round2(clamp(baseCarbsPerKg, tier.minGPerKg, tier.maxGPerKg));
-    const carbsG = Math.round(weightKg * carbsPerKg);
+    let carbsPerKg = round2(clamp(baseCarbsPerKg, tier.minGPerKg, tier.maxGPerKg));
+    let carbsG = Math.round(weightKg * carbsPerKg);
 
     const proteinPerKg =
       day.hasKbox && (residual36h > 60 || day.hasKeySession)
@@ -385,7 +385,7 @@ export function computeWeeklyNutritionPlan({
           : 1.9;
     const proteinG = Math.round(weightKg * proteinPerKg);
 
-    const fatPerKg =
+    let fatPerKg =
       tier.id === "HIGH_CARB_LOAD"
         ? 1.0
         : tier.id === "PERF_MODERATE_HIGH"
@@ -393,7 +393,7 @@ export function computeWeeklyNutritionPlan({
           : tier.id === "AEROBIC_MODERATE"
             ? 1.2
             : 1.3;
-    const fatG = Math.round(weightKg * fatPerKg);
+    let fatG = Math.round(weightKg * fatPerKg);
 
     // BMR (Mifflin-St Jeor simplifié ou repli 24.3 kcal/kg) * facteur NEAT hors sport (1.35) proratisé hors temps d'effort + dépense exercice (1 kJ ≈ 1 kcal)
     const bmrKcal = weightKg * 24.3;
@@ -403,10 +403,20 @@ export function computeWeeklyNutritionPlan({
     const tdeeKcal = Math.round(bmrKcal * neatFactor * nonExerciseFactor + exerciseKcal);
     const minSafeIntakeKcal = Math.round(tdeeKcal - 1500);
     const rawIntakeKcal = Math.round(carbsG * 4 + proteinG * 4 + fatG * 9);
-    const targetIntakeKcal =
-      tdeeKcal > 4800 && rawIntakeKcal < minSafeIntakeKcal
-        ? minSafeIntakeKcal
-        : rawIntakeKcal;
+    if (tdeeKcal > 4800 && rawIntakeKcal < minSafeIntakeKcal) {
+      const deficitKcal = minSafeIntakeKcal - rawIntakeKcal;
+      const maxCarbsG = Math.round(weightKg * 12.0);
+      const addCarbsG = Math.min(
+        Math.max(0, maxCarbsG - carbsG),
+        Math.round((deficitKcal * 0.7) / 4)
+      );
+      carbsG += addCarbsG;
+      const remKcal = Math.max(0, deficitKcal - addCarbsG * 4);
+      fatG += Math.round(remKcal / 9);
+      carbsPerKg = round2(carbsG / weightKg);
+      fatPerKg = round2(fatG / weightKg);
+    }
+    const targetIntakeKcal = Math.round(carbsG * 4 + proteinG * 4 + fatG * 9);
 
     const waterLiters = round2(
       weightKg * 0.035 + (day.durationMin / 60) * 0.65 + (day.hasHeat ? 0.8 : 0)
