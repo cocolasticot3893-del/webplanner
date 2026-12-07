@@ -25,7 +25,7 @@ test-js *args="":
 
 # Génère un bundle d'audit plafonné à 450 Ko (ex: just bundle src/ 400 .py)
 bundle target="." max_kb="450" ext="":
-    uv run python C:\Workspace\_tools\make_bundle.py {{target}} --max-kb {{max_kb}} --ext "{{ext}}" --out audit_bundle.md
+    uv run python C:\Workspace\00_INFRA\scripts\tools\make_bundle.py {{target}} --max-kb {{max_kb}} --ext "{{ext}}" --out audit_bundle.md
 
 # Hygiène Git avant ou après session Antigravity
 diff:
