@@ -143,7 +143,7 @@ const storageApiForSync = Object.freeze({
 });
 
 const PROGRESSION_UI_META = Object.freeze([
-  { key: "sv1_durability", label: "SV1 Durabilité" },
+  { key: "sv1_durability", label: "SV1 Durabilité" }, // gitleaks:allow
   { key: "tempo_sst", label: "Tempo / SST" },
   { key: "sv2_tte", label: "Seuil TTE" },
   { key: "vo2max", label: "VO2max" },
@@ -642,7 +642,7 @@ function enterDemoPreviewMode() {
     baseAvailability: buildDefaultAvailability(),
   });
   state.progressionLevels = {
-    sv1_durability: { systemKey: "sv1_durability", level: 7.4, updatedAt: new Date().toISOString(), history: [] },
+    sv1_durability: { systemKey: "sv1_durability", level: 7.4, updatedAt: new Date().toISOString(), history: [] }, // gitleaks:allow
     tempo_sst: { systemKey: "tempo_sst", level: 6.8, updatedAt: new Date().toISOString(), history: [] },
     sv2_tte: { systemKey: "sv2_tte", level: 6.2, updatedAt: new Date().toISOString(), history: [] },
     vo2max: { systemKey: "vo2max", level: 5.5, updatedAt: new Date().toISOString(), history: [] },

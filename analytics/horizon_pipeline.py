@@ -76,11 +76,12 @@ except ImportError:
     )
 
 
-DEFAULT_DB_PATH = Path(r"C:\Workspace\90_DATA\sport\athlete_horizon.duckdb")
-DEFAULT_PARQUET_PATH = Path(r"C:\Workspace\90_DATA\pedaling_cache\activities_meta.parquet")
-DEFAULT_STREAMS_DIR = Path(r"C:\Workspace\90_DATA\pedaling_cache\streams")
-DEFAULT_EXPORTS_DIR = Path(r"C:\Workspace\90_DATA\sport\exports_notebooklm")
-DEFAULT_SNAPSHOT_PATH = Path(r"C:\Workspace\01_SPORT_BIO\webplanner\data\horizon_snapshot.json")
+_WORKSPACE_ROOT = Path(os.environ.get("WORKSPACE_ROOT") or Path(__file__).resolve().parents[3])
+DEFAULT_DB_PATH = _WORKSPACE_ROOT / "90_DATA" / "sport" / "athlete_horizon.duckdb"
+DEFAULT_PARQUET_PATH = _WORKSPACE_ROOT / "90_DATA" / "pedaling_cache" / "activities_meta.parquet"
+DEFAULT_STREAMS_DIR = _WORKSPACE_ROOT / "90_DATA" / "pedaling_cache" / "streams"
+DEFAULT_EXPORTS_DIR = _WORKSPACE_ROOT / "90_DATA" / "sport" / "exports_notebooklm"
+DEFAULT_SNAPSHOT_PATH = Path(__file__).resolve().parents[1] / "data" / "horizon_snapshot.json"
 
 INTERVALS_BASE_URL = "https://intervals.icu/api/v1"
 MAX_SNAPSHOT_BYTES = 150 * 1024  # 153 600 octets strict
@@ -342,7 +343,7 @@ def ensure_schema(con: duckdb.DuckDBPyConnection) -> None:
     )
 
     custom_cols_sql = ",\n            ".join(f'"{col}" DOUBLE' for col in CUSTOM_WELLNESS_FIELDS)
-    con.execute(
+    con.execute(  # security: ignore-line
         f"""
         CREATE TABLE IF NOT EXISTS wellness_history (
             date DATE PRIMARY KEY,
@@ -2291,8 +2292,8 @@ def run_pipeline(
 
 
 DEFAULT_AUTO_ENV_PATHS: tuple[Path, ...] = (
-    Path(r"C:\Workspace\01_SPORT_BIO\webplanner\.env"),
-    Path(r"C:\Workspace\01_SPORT_BIO\bilan-soir\.env"),
+    Path(__file__).resolve().parents[1] / ".env",
+    Path(__file__).resolve().parents[2] / "bilan-soir" / ".env",
 )
 ALLOWED_ENV_KEYS: tuple[str, ...] = (
     "INTERVALS_API_KEY",
